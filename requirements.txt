@@ -1,0 +1,17 @@
+# Dubtail — Python dependencies.
+#
+# ffmpeg and ffprobe must also be on your PATH. They are not Python packages
+# and cannot be installed from this file:
+#   macOS          brew install ffmpeg
+#   Debian/Ubuntu  sudo apt install ffmpeg
+#
+# Needs Python 3.8+ (the code uses assignment expressions).
+#
+# Developed and tested against numpy 2.5.1 / scipy 1.18.0 on Python 3.14.
+# The lower bounds below are conservative rather than verified: Dubtail only
+# uses long-stable APIs (scipy.io.wavfile, scipy.signal.stft / fftconvolve /
+# resample_poly), so older releases are expected to work, but the tested
+# combination is the one named above.
+
+numpy>=1.20
+scipy>=1.7

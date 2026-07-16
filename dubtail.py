@@ -1,0 +1,1523 @@
+#!/usr/bin/env python3
+"""Dubtail — slot a dub or commentary track neatly into a reference video.
+
+Two sources of the same episode or race are rarely cut identically: intros,
+ad breaks and outros differ, and sometimes the dub runs faster (PAL speedup).
+Dubtail works out which piece of dub audio belongs where in the reference and
+puts it there — like a dovetail joint.
+
+How it works:
+  1. Extract mono 16kHz audio from both files (ffmpeg).
+  2. Matching signal: onset envelopes in the music band (--match audio,
+     robust against different voices) or motion envelopes from the video
+     (--match video, for sports where the audio is too monotonous).
+  3. Windowed cross-correlation -> offset curve (t_ref - t_dub per window).
+  4. Detect a speed difference (PAL speedup etc.); correct it with atempo.
+  5. Cluster the curve into plateaus + change-point detection -> segments;
+     jumps = differing cuts (intro / ad breaks / outro).
+  6. Video arbitration: every offset jump must be confirmed by the frames.
+     A chronology filter throws out replays and post-race analysis.
+  7. Segment edges via evidence optimisation (image + audio per 0.2s slot).
+  8. Render the dub at full quality onto the reference timeline, optionally
+     fill gaps with the original audio (--fill), encode AC3 and mux.
+  9. Verify: residual offset of the output against the reference.
+
+Note on naming: internally the dub track is called "nl" and the reference
+"en" (this tool grew out of syncing Dutch dubs onto English sources). Both
+sides accept any language.
+
+Usage:
+  python3 dubtail.py <dub_file> <reference_file> [options]
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+from scipy.io import wavfile
+from scipy.signal import stft, fftconvolve, resample_poly
+
+SR = 16000
+NFFT = 1024
+HOP = 256
+FRATE = SR / HOP          # 62.5 envelope frames per second
+
+WIN_S = 15.0              # window for the global offset search
+STEP_S = 5.0
+MARGIN_MIN = 0.12         # minimum peak margin before trusting a window
+PEAK_MIN = 0.30
+PLATEAU_JUMP = 0.35       # offset jump (s) that starts a new plateau
+SPEED_TOL = 3e-4          # relative speed deviation above which we correct
+EDGE_NCC_MIN = 0.20       # local correlation needed to extend a plateau edge
+FADE_S = 0.02             # in/out fade per segment to avoid clicks
+OUT_SR = 48000
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, check=True, capture_output=True, **kw)
+
+
+def extract_wav(src, dst, atempo=None, astream=0):
+    af = ["-af", f"atempo={atempo:.8f}"] if atempo else []
+    run(["ffmpeg", "-v", "error", "-y", "-i", src, "-map", f"0:a:{astream}",
+         "-vn", "-ac", "1", "-ar", str(SR), *af, "-c:a", "pcm_s16le", dst])
+
+
+# Each language's own name (endonym) plus every ISO 639 spelling that means
+# it: 639-1 (2-letter) and the 639-2/B and 639-2/T variants where they differ.
+# Files in the wild use all of them interchangeably.
+LANGUAGES = [
+    ("Nederlands", {"nld", "dut", "nl"}),
+    ("English", {"eng", "en"}),
+    ("Deutsch", {"deu", "ger", "de"}),
+    ("Français", {"fra", "fre", "fr"}),
+    ("Español", {"spa", "es"}),
+    ("Italiano", {"ita", "it"}),
+    ("Português", {"por", "pt"}),
+    ("Polski", {"pol", "pl"}),
+    ("Svenska", {"swe", "sv"}),
+    ("Dansk", {"dan", "da"}),
+    ("Norsk", {"nor", "no"}),
+    ("Suomi", {"fin", "fi"}),
+    ("Íslenska", {"isl", "ice", "is"}),
+    ("Čeština", {"ces", "cze", "cs"}),
+    ("Slovenčina", {"slk", "slo", "sk"}),
+    ("Magyar", {"hun", "hu"}),
+    ("Română", {"ron", "rum", "ro"}),
+    ("Ελληνικά", {"ell", "gre", "el"}),
+    ("Русский", {"rus", "ru"}),
+    ("Türkçe", {"tur", "tr"}),
+    ("العربية", {"ara", "ar"}),
+    ("עברית", {"heb", "he"}),
+    ("日本語", {"jpn", "ja"}),
+    ("中文", {"zho", "chi", "zh"}),
+    ("한국어", {"kor", "ko"}),
+    ("Bahasa Indonesia", {"ind", "id"}),
+    ("ไทย", {"tha", "th"}),
+    ("Tiếng Việt", {"vie", "vi"}),
+]
+
+
+def lang_variants(code):
+    """All spellings of a language code, so a stream tagged 'dut' is found
+    when the user asked for 'nld' (and vice versa)."""
+    code = (code or "").lower()
+    for _, group in LANGUAGES:
+        if code in group:
+            return group
+    return {code}
+
+
+def lang_title(code):
+    """The language's own name, for use as a track title: nld -> Nederlands,
+    eng -> English, deu -> Deutsch. None for codes we do not know (including
+    zxx = no linguistic content), so no title gets written and the player
+    falls back to whatever it makes of the language tag."""
+    code = (code or "").lower()
+    for name, group in LANGUAGES:
+        if code in group:
+            return name
+    return None
+
+
+def pick_audio_stream(path, langs):
+    """Pick the audio stream tagged with the wanted language (dub files often
+    also carry the original); without language tags: the first stream."""
+    r = run(["ffprobe", "-v", "error", "-select_streams", "a",
+             "-show_entries", "stream=index:stream_tags=language",
+             "-of", "json", path])
+    streams = json.loads(r.stdout).get("streams", [])
+    for i, s in enumerate(streams):
+        if s.get("tags", {}).get("language", "").lower() in langs:
+            return i, s["tags"]["language"], len(streams)
+    return 0, None, len(streams)
+
+
+def media_duration(src):
+    r = run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", src])
+    return float(r.stdout.strip())
+
+
+def onset_envelope_from_signal(x):
+    """Onset envelope in the "music band": bass (0-250Hz) + highs (3.5-8kHz).
+
+    Speech (~300-3000Hz) is skipped so the differing dub/original voices do
+    not pollute the correlation; drums, bass and bright SFX remain.
+    """
+    f, _, Z = stft(x, fs=SR, nperseg=NFFT, noverlap=NFFT - HOP, padded=False)
+    env = None
+    for sel in (f <= 250, f >= 3500):  # normalise per band, else bass dominates
+        mag = np.log1p(100 * np.abs(Z[sel]))
+        flux = np.diff(mag, axis=1)
+        flux[flux < 0] = 0
+        e = flux.sum(axis=0)
+        med = np.convolve(e, np.ones(int(FRATE * 2)) / (FRATE * 2), mode="same")
+        e = e / (med + 1e-3)
+        env = e if env is None else env + e
+    return env.astype(np.float32)
+
+
+def onset_envelope(path):
+    sr, x = wavfile.read(path)
+    assert sr == SR
+    return onset_envelope_from_signal(x.astype(np.float32) / 32768.0)
+
+
+def motion_envelope_full(path, mfps=12.5):
+    """Motion envelope of the whole file, upsampled to FRATE.
+
+    For sources where audio matching is not distinctive enough (F1: hours of
+    monotonous engine noise) the video's shot cuts are the fingerprint. Both
+    sources share the world feed, so the motion envelopes match exactly where
+    the same picture is broadcast.
+    """
+    px = VW * VH
+    p = subprocess.Popen(
+        ["ffmpeg", "-v", "error", "-i", path, "-map", "0:v:0",
+         "-vf", f"fps={mfps},scale={VW}:{VH},format=gray",
+         "-f", "rawvideo", "-"], stdout=subprocess.PIPE)
+    carry = b""
+    prev = None
+    diffs = []
+    while True:
+        buf = p.stdout.read(px * 2048)
+        if not buf:
+            break
+        buf = carry + buf
+        n = len(buf) // px
+        carry = buf[n * px:]
+        frames = np.frombuffer(buf[:n * px], dtype=np.uint8) \
+            .reshape(n, VH, VW).astype(np.float32)
+        if prev is not None:
+            frames = np.concatenate([prev[None], frames])
+        if len(frames) > 1:
+            diffs.append(np.abs(np.diff(frames, axis=0)).mean(axis=(1, 2)))
+        prev = frames[-1]
+    p.wait()
+    env = np.concatenate(diffs) if diffs else np.zeros(1, dtype=np.float32)
+    med = np.convolve(env, np.ones(int(mfps * 2)) / (mfps * 2), mode="same")
+    env = (env / (med + 1e-3)).astype(np.float32)
+    n_out = int(len(env) * FRATE / mfps)
+    return np.interp(np.arange(n_out) * mfps / FRATE,
+                     np.arange(len(env)), env).astype(np.float32)
+
+
+def chain_filter(segs):
+    """Enforce chronology: keep the segment chain with maximum covered time
+    in which reference time keeps moving forward and the offset does not fall
+    back substantially.
+
+    Replays (recaps after an ad break, post-race analysis) match genuinely
+    existing material but at an "impossible" offset — in a source where only
+    material was cut out, the offset can only grow. A small step back (~5s)
+    is allowed: broadcasters sometimes rewind a little when resuming.
+    """
+    if len(segs) <= 1:
+        return segs
+
+    def en_range(s):
+        return (s["track"][0][0] + s["offset"],
+                s["track"][-1][0] + 8.0 + s["offset"])
+
+    def ref_mid(s):
+        """Centre of a segment in reference time. The chain is judged on
+        centres, not on range endpoints: the fine tracks of neighbouring
+        segments legitimately overlap at their fringes, because every plateau
+        also scans the gaps around it. Demanding non-overlapping ranges threw
+        away whole real segments (a series' closing act) — a replay betrays
+        itself by its offset and by sitting minutes back, not by a few
+        seconds of fringe overlap.
+        """
+        return float(np.median(s["track"][:, 0])) + s["offset"]
+
+    w = [s["track"][-1][0] - s["track"][0][0] + 8.0 for s in segs]
+    best, prev = list(w), [-1] * len(segs)
+    for i in range(len(segs)):
+        for j in range(i):
+            # segs are in dub-time order, so reference time must move forward
+            # too, and the offset must not fall back
+            ok = (ref_mid(segs[i]) > ref_mid(segs[j])
+                  and segs[i]["offset"] >= segs[j]["offset"] - 5.0)
+            if ok and best[j] + w[i] > best[i]:
+                best[i], prev[i] = best[j] + w[i], j
+    i = int(np.argmax(best))
+    keep = set()
+    while i >= 0:
+        keep.add(i)
+        i = prev[i]
+    for i, s in enumerate(segs):
+        if i not in keep:
+            a, b = en_range(s)
+            print(f"      chronology filter: segment REF {a:.0f}-{b:.0f}s "
+                  f"(offset {s['offset']:+.1f}s) rejected — replay/recap")
+    return [s for i, s in enumerate(segs) if i in keep]
+
+
+def rms_track(path):
+    """RMS per envelope frame — the normalised envelopes lose all energy
+    information (silence is inflated into "signal"), so real silence
+    detection has to come from the raw audio."""
+    sr, x = wavfile.read(path)
+    x = x.astype(np.float32) / 32768.0
+    n = len(x) // HOP * HOP
+    return np.sqrt((x[:n].reshape(-1, HOP) ** 2).mean(axis=1))
+
+
+def rms_floor(rms):
+    loud = rms[rms > rms.max() * 0.001]
+    return 0.1 * float(np.median(loud)) if len(loud) else 1e-3
+
+
+def win_rms(rms, t, dur):
+    a, b = int(t * FRATE), int((t + dur) * FRATE)
+    if a < 0 or b > len(rms) or b <= a:
+        return 0.0
+    return float(np.median(rms[a:b]))
+
+
+def sliding_norm(e, L):
+    c1 = np.concatenate([[0], np.cumsum(e)])
+    c2 = np.concatenate([[0], np.cumsum(e * e)])
+    s1 = c1[L:] - c1[:-L]
+    var = (c2[L:] - c2[:-L]) - s1 * s1 / L
+    var[var < 1e-9] = 1e-9
+    return np.sqrt(var), s1
+
+
+def offset_curve(env_nl, env_en, step_s=STEP_S):
+    """Best matching reference position per dub window.
+
+    -> rows of (t_nl, t_en, peak, margin)
+    """
+    L, step = int(WIN_S * FRATE), int(step_s * FRATE)
+    norm_en, sum_en = sliding_norm(env_en, L)
+    rows = []
+    for start in range(0, len(env_nl) - L, step):
+        w = env_nl[start:start + L] - env_nl[start:start + L].mean()
+        nw = np.linalg.norm(w)
+        if nw < 1e-6:
+            continue
+        w /= nw
+        corr = fftconvolve(env_en, w[::-1], mode="valid")
+        corr = (corr - sum_en * w.sum() / L) / norm_en
+        best = int(np.argmax(corr))
+        peak = float(corr[best])
+        lo, hi = max(0, best - int(2 * FRATE)), best + int(2 * FRATE)
+        c2 = corr.copy()
+        c2[lo:hi] = -1
+        rows.append((start / FRATE, best / FRATE, peak, peak - float(c2.max())))
+    return np.array(rows)
+
+
+COMMON_RATES = (23.976, 24.0, 25.0, 29.97, 30.0)
+
+
+def stretch_env(env, f):
+    """Rescale an envelope in time by factor f (analysis trick: no audio
+    resampling needed to test a speed candidate)."""
+    n = int(len(env) * f)
+    return np.interp(np.arange(n) / f,
+                     np.arange(len(env)), env).astype(np.float32)
+
+
+def video_fps(path):
+    r = run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0", path])
+    try:
+        num, den = r.stdout.decode().strip().split("/")
+        return float(num) / float(den)
+    except (ValueError, ZeroDivisionError):
+        return None
+
+
+def probe_speed(env_nl, env_en, fps_nl=None, fps_en=None):
+    """Generically find the speed factor that produces reliable matches.
+
+    With a real speed difference (e.g. PAL speedup) the audio drifts so far
+    within a single correlation window that NO window matches reliably — the
+    regression in detect_speed then has nothing to stand on. This probe counts
+    reliable windows per factor, in three layers:
+      1. derived candidates: ratios of common content rates plus the fps
+         ratio of this specific pair;
+      2. continuous grid scan 0.84-1.20 (1% steps) as a safety net for
+         non-standard factors;
+      3. local refinement around the winner (0.2% steps), preferring an exact
+         standard ratio nearby (masters are rarely "almost" PAL — they either
+         are or they aren't).
+    The regression in the main loop polishes off the remaining residual.
+    """
+    def count(f):
+        """Score = (number of reliable windows, sum of their margins).
+
+        The margin sum breaks ties between near-identical factors (within
+        ~0.3% the same windows are reliable, but the exact factor gives
+        sharper peaks).
+        """
+        e = stretch_env(env_nl, f) if abs(f - 1.0) > 1e-9 else env_nl
+        rows = offset_curve(e, env_en, step_s=30.0)
+        if not len(rows):
+            return (0, 0.0)
+        m = (rows[:, 3] > MARGIN_MIN) & (rows[:, 2] > PEAK_MIN)
+        return (int(m.sum()), float(rows[m][:, 3].sum()))
+
+    derived = {a / b for a in COMMON_RATES for b in COMMON_RATES}
+    if fps_nl and fps_en:
+        derived |= {fps_en / fps_nl, fps_nl / fps_en}
+    grid = set(np.round(np.arange(0.84, 1.2001, 0.01), 6))
+    cands = sorted(f for f in derived | grid | {1.0} if 0.8 <= f <= 1.25)
+
+    counts = {}
+    score = lambda f: counts[f][1]  # margin sum leads; sharper than the count
+    for f in cands:
+        # skip near-identical candidates (saves dozens of probes)
+        if any(abs(f - g) < 5e-4 for g in counts):
+            continue
+        counts[f] = count(f)
+    best = max(counts, key=score)
+
+    # local refinement around the winner
+    for d in (-0.004, -0.002, 0.002, 0.004):
+        f = round(best * (1 + d), 6)
+        if f not in counts:
+            counts[f] = count(f)
+    refined = max(counts, key=score)
+    # an exact standard ratio nearby wins on a (near) tie
+    near = [f for f in derived if abs(f / refined - 1) < 0.004]
+    if near:
+        for f in near:
+            counts.setdefault(f, count(f))
+        best_std = max(near, key=score)
+        if score(best_std) >= 0.95 * score(refined):
+            refined = best_std
+    # only deviate from 1.0 if that convincingly yields more matches
+    n1 = counts.get(1.0, (0, 0.0))[0]
+    if counts[refined][0] < max(3, 2 * n1):
+        refined = 1.0
+    top = sorted(counts.items(), key=lambda kv: -kv[1][1])[:3]
+    return refined, {round(f, 5): round(s[1], 1) for f, s in top}
+
+
+def detect_speed(rows):
+    """Speed factor f in t_en = o + f*t_nl, estimated within plateaus."""
+    conf = rows[(rows[:, 3] > MARGIN_MIN) & (rows[:, 2] > PEAK_MIN)]
+    if len(conf) < 6:
+        return 1.0
+    slopes, weights = [], []
+    for plat in split_plateaus(conf):
+        if len(plat) < 6:
+            continue
+        t_nl, t_en = plat[:, 0], plat[:, 1]
+        f = np.polyfit(t_nl, t_en, 1)[0]
+        slopes.append(f)
+        weights.append(len(plat))
+    if not slopes:
+        return 1.0
+    return float(np.average(slopes, weights=weights))
+
+
+def split_plateaus(conf):
+    """Group consecutive confident windows with a (near) equal offset."""
+    groups, cur = [], [conf[0]]
+    for row in conf[1:]:
+        if abs((row[1] - row[0]) - (cur[-1][1] - cur[-1][0])) < PLATEAU_JUMP:
+            cur.append(row)
+        else:
+            groups.append(np.array(cur))
+            cur = [row]
+    groups.append(np.array(cur))
+    # noise: drop single-window groups with a low margin
+    return [g for g in groups if len(g) >= 2 or g[0][3] > 0.3]
+
+
+def local_ncc(env_nl, env_en, t_nl, offset, win_s=2.0):
+    """Correlation of a short dub window against the reference at exactly
+    this offset."""
+    L = int(win_s * FRATE)
+    a = int(t_nl * FRATE)
+    b = int((t_nl + offset) * FRATE)
+    if a < 0 or b < 0 or a + L > len(env_nl) or b + L > len(env_en):
+        return -1.0
+    w1 = env_nl[a:a + L] - env_nl[a:a + L].mean()
+    w2 = env_en[b:b + L] - env_en[b:b + L].mean()
+    d = np.linalg.norm(w1) * np.linalg.norm(w2)
+    return float(np.dot(w1, w2) / d) if d > 1e-9 else -1.0
+
+
+def local_offset(env_nl, env_en, t_nl, base_off, win_s=8.0, search_s=0.6):
+    """Refined offset around base_off for one window. -> (offset, ncc) or None."""
+    L = int(win_s * FRATE)
+    a = int(t_nl * FRATE)
+    if a < 0 or a + L > len(env_nl):
+        return None
+    w = env_nl[a:a + L] - env_nl[a:a + L].mean()
+    nw = np.linalg.norm(w)
+    if nw < 1e-6:
+        return None
+    w /= nw
+    b0 = int((t_nl + base_off) * FRATE)
+    R = int(search_s * FRATE)
+    lo = max(0, b0 - R)
+    seg = env_en[lo:b0 + R + L]
+    if len(seg) < L + 2:
+        return None
+    corr = fftconvolve(seg, w[::-1], mode="valid")
+    norms, sums = sliding_norm(seg, L)
+    corr = (corr - sums * w.sum() / L) / norms
+    k = int(np.argmax(corr))
+    peak = float(corr[k])
+    kf = float(k)
+    if 0 < k < len(corr) - 1:  # parabolic interpolation for sub-frame precision
+        y0, y1, y2 = corr[k - 1], corr[k], corr[k + 1]
+        kf += 0.5 * (y0 - y2) / (y0 - 2 * y1 + y2 + 1e-12)
+    return (lo + kf) / FRATE - t_nl, peak
+
+
+def fine_track(env_nl, env_en, t_lo, t_hi, base_off, step_s=2.0):
+    """Fine offset track within a plateau. -> array of (t_nl, offset, ncc)."""
+    pts = []
+    for t in np.arange(t_lo, t_hi - 6.0, step_s):
+        r = local_offset(env_nl, env_en, t, base_off)
+        if r and r[1] > 0.25:
+            pts.append((t, r[0], r[1]))
+    return np.array(pts) if pts else np.empty((0, 3))
+
+
+def wmedian(vals, weights):
+    order = np.argsort(vals)
+    c = np.cumsum(weights[order])
+    return float(vals[order][np.searchsorted(c, c[-1] / 2)])
+
+
+def split_fine(track, min_step=0.04, min_support=3):
+    """Recursive change-point detection on the fine track.
+
+    Splits where the weighted median offset jumps by more than min_step and
+    both sides have enough reliable points. -> list of (track, offset).
+    """
+    if len(track) < 2 * min_support:
+        return [(track, wmedian(track[:, 1], track[:, 2]))]
+    best_gain, best_i = 0.0, None
+    for i in range(min_support, len(track) - min_support):
+        m1 = wmedian(track[:i, 1], track[:i, 2])
+        m2 = wmedian(track[i:, 1], track[i:, 2])
+        # consistency requirement: points near the split must support the step
+        near1 = track[max(0, i - min_support):i, 1]
+        near2 = track[i:i + min_support, 1]
+        if abs(np.median(near1) - m1) > min_step or abs(np.median(near2) - m2) > min_step:
+            continue
+        gain = abs(m2 - m1)
+        if gain > best_gain:
+            best_gain, best_i = gain, i
+    if best_i is None or best_gain < min_step:
+        return [(track, wmedian(track[:, 1], track[:, 2]))]
+    return (split_fine(track[:best_i], min_step, min_support)
+            + split_fine(track[best_i:], min_step, min_support))
+
+
+def split_gaps(track, max_gap=12.0):
+    """Split a fine track where there is no match for more than max_gap s.
+
+    Pieces with the same offset are merged again later (bridging); this only
+    prevents a segment from claiming material without evidence.
+    """
+    if not len(track):
+        return []
+    pieces, start = [], 0
+    for i in range(1, len(track)):
+        if track[i][0] - track[i - 1][0] > max_gap:
+            pieces.append(track[start:i])
+            start = i
+    pieces.append(track[start:])
+    return pieces
+
+
+def seg_score(env_nl, env_en, track, offset):
+    """Mean local correlation of a sub-track at a given offset."""
+    vals = [local_ncc(env_nl, env_en, t, offset, win_s=6.0) for t in track[:, 0]]
+    return float(np.mean(vals))
+
+
+def merge_weak_splits(env_nl, env_en, segs):
+    """Validate every split: both sides must prefer their own offset.
+
+    Dialogue-heavy stretches produce noise splits; those are merged back here
+    so no unnecessary cuts land in speech.
+    """
+    changed = True
+    while changed:
+        changed = False
+        i = 0
+        while i + 1 < len(segs):
+            a, b = segs[i], segs[i + 1]
+            if abs(a["offset"] - b["offset"]) < 0.025:
+                keep = False
+            else:
+                keep = (seg_score(env_nl, env_en, a["track"], a["offset"])
+                        > seg_score(env_nl, env_en, a["track"], b["offset"]) + 0.02
+                        and seg_score(env_nl, env_en, b["track"], b["offset"])
+                        > seg_score(env_nl, env_en, b["track"], a["offset"]) + 0.02)
+            if keep:
+                i += 1
+            else:
+                track = np.vstack([a["track"], b["track"]])
+                segs[i] = {"offset": wmedian(track[:, 1], track[:, 2]),
+                           "track": track}
+                del segs[i + 1]
+                changed = True
+    return segs
+
+
+def find_boundary(env_nl, env_en, o1, o2, t_lo, t_hi):
+    """Crossover point (in dub time) where offset o1 turns into o2."""
+    ts = np.arange(t_lo, t_hi, 0.1)
+    if not len(ts):
+        return (t_lo + t_hi) / 2
+    s1 = np.array([local_ncc(env_nl, env_en, t, o1) for t in ts])
+    s2 = np.array([local_ncc(env_nl, env_en, t, o2) for t in ts])
+    # pick the point that explains both sides maximally
+    c1 = np.concatenate([[0], np.cumsum(s1)])
+    c2r = np.concatenate([[0], np.cumsum(s2[::-1])])[::-1]
+    score = c1[:-1] + c2r[1:]
+    return float(ts[int(np.argmax(score))])
+
+
+def extend_edge(env_nl, env_en, offset, t_start, direction, t_limit):
+    """Extend a plateau towards the start/end while the correlation holds.
+
+    One weak window (e.g. pure dialogue) is allowed; two in a row is not.
+    """
+    t, step, misses = t_start, 0.5 * direction, 0
+    good = t_start
+    while True:
+        nxt = t + step
+        if (direction < 0 and nxt < t_limit) or (direction > 0 and nxt > t_limit):
+            break
+        if local_ncc(env_nl, env_en, nxt, offset, win_s=4.0) < EDGE_NCC_MIN:
+            misses += 1
+            if misses > 1:
+                break
+        else:
+            misses = 0
+            good = nxt
+        t = nxt
+    return good
+
+
+VW, VH = 64, 36
+CMP_ASPECT = None  # shared aspect ratio for comparisons (see main)
+
+
+def has_video(path):
+    r = run(["ffprobe", "-v", "error", "-select_streams", "v",
+             "-show_entries", "stream=codec_type", "-of", "csv=p=0", path])
+    return b"video" in r.stdout
+
+
+def display_aspect(path):
+    r = run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height,sample_aspect_ratio",
+             "-of", "csv=p=0", path])
+    w, h, sar = (r.stdout.decode().strip().split(",") + ["1:1"])[:3]
+    try:
+        num, den = sar.split(":")
+        s = float(num) / float(den) if float(den) else 1.0
+    except ValueError:
+        s = 1.0
+    return float(w) / float(h) * (s or 1.0)
+
+
+def grab_frames(path, t0, dur, fps):
+    t0 = max(0.0, t0)
+    vf = f"fps={fps},scale={VW}:{VH},format=gray"
+    if CMP_ASPECT:
+        # crop both sources to the same aspect ratio: a 4:3 center-crop master
+        # next to a 16:9 master would otherwise never match
+        a = f"{CMP_ASPECT:.6f}"
+        vf = (f"fps={fps},crop=min(iw\\,ih*{a}):min(ih\\,iw/{a}),"
+              f"scale={VW}:{VH},format=gray")
+    r = run(["ffmpeg", "-v", "error", "-ss", f"{t0:.3f}", "-i", path,
+             "-t", f"{dur:.3f}", "-vf", vf, "-f", "rawvideo", "-"])
+    n = len(r.stdout) // (VW * VH)
+    frames = np.frombuffer(r.stdout[:n * VW * VH], dtype=np.uint8)
+    return frames.reshape(n, VH, VW).astype(np.float32), t0
+
+
+VFPS = 25
+
+
+def frame_flat(f):
+    """Is this frame (near) uniform, with nothing to compare?
+
+    Measured with the median absolute deviation rather than the standard
+    deviation: a station watermark burnt into the corner of an otherwise
+    black frame lifts the std enough to pass for real content, and the
+    comparison then judges watermark-versus-whatever and reports a confident
+    mismatch. The MAD ignores that handful of bright pixels, so black stays
+    black — and a transition to black stops vetoing perfectly good audio.
+    """
+    med = np.median(f)
+    return float(np.median(np.abs(f - med))) < 2.0
+
+
+def motion_envelope(path, t0, dur, a=1.0):
+    """1D motion envelope: mean frame difference per time step.
+
+    a = time scale of this file relative to the (atempo-corrected) analysis
+    time: sampling happens at VFPS*a in file time so the envelope is uniform
+    in analysis time.
+    """
+    frames, t0c = grab_frames(path, t0 * a, dur * a, VFPS * a)
+    if len(frames) < 2 * VFPS:
+        return None, t0c / a
+    d = np.abs(np.diff(frames, axis=0)).mean(axis=(1, 2))
+    med = np.convolve(d, np.ones(VFPS) / VFPS, mode="same")
+    return (d / (med + 1e-3)).astype(np.float32), t0c / a
+
+
+def video_offset_side(en_path, nl_path, t_nl_c, offset, side, win=20.0,
+                      search=1.5, nl_a=1.0):
+    """Measure the offset on one side of a boundary via motion correlation.
+
+    Cross-correlates the motion envelopes of both videos over a window of
+    `win` seconds — it integrates all motion, so it is far more robust in
+    quiet scenes than single-frame comparison. None = insufficient signal.
+    """
+    nl_t0 = t_nl_c - win - 2.0 if side < 0 else t_nl_c + 2.0
+    m_nl, nl_t0c = motion_envelope(nl_path, nl_t0, win, nl_a)
+    if m_nl is None:
+        return None
+    m_en, en_t0c = motion_envelope(en_path, nl_t0c + offset - search,
+                                   win + 2 * search)
+    if m_en is None or len(m_en) < len(m_nl) + 10:
+        return None
+    w = m_nl - m_nl.mean()
+    nw = np.linalg.norm(w)
+    if nw < 1e-6:
+        return None
+    w /= nw
+    corr = fftconvolve(m_en, w[::-1], mode="valid")
+    norms, sums = sliding_norm(m_en, len(w))
+    corr = (corr - sums * w.sum() / len(w)) / norms
+    k = int(np.argmax(corr))
+    peak = float(corr[k])
+    s = corr.copy()
+    s[max(0, k - VFPS // 2):k + VFPS // 2] = -1  # margin outside +-0.5s
+    if peak < 0.4 or (len(s) and peak - s.max() < 0.10):
+        return None
+    kf = float(k)
+    if 0 < k < len(corr) - 1:
+        y0, y1, y2 = corr[k - 1], corr[k], corr[k + 1]
+        kf += 0.5 * (y0 - y2) / (y0 - 2 * y1 + y2 + 1e-12)
+    return (en_t0c + kf / VFPS) - nl_t0c
+
+
+def frame_vote(en_path, nl_path, t_lo, t_hi, off_own, off_alt, nl_a, n=8):
+    """Head-to-head: do the frames in reference window [t_lo, t_hi] prefer
+    off_own or off_alt? -> (wins_own, wins_alt, judged)
+
+    Deliberately compares frames exactly, without the FTOL tolerance used
+    elsewhere: the whole point is to resolve a difference of a few frames,
+    which that tolerance would mask. Both hypotheses face the same motion, so
+    the head-to-head comparison stays fair.
+    """
+    wins_own = wins_alt = judged = 0
+    for t in np.linspace(t_lo, t_hi, n):
+        en, _ = grab_frames(en_path, t, 0.05, VFPS)
+        if not len(en) or frame_flat(en[0]):
+            continue
+        a = en[0] - en[0].mean()
+        na = np.linalg.norm(a)
+        scores = []
+        for off in (off_own, off_alt):
+            nl, _ = grab_frames(nl_path, (t - off) * nl_a, 0.05, VFPS)
+            if not len(nl) or frame_flat(nl[0]):
+                scores.append(None)
+                continue
+            b = nl[0] - nl[0].mean()
+            scores.append(float((a * b).sum() / (na * np.linalg.norm(b))))
+        if any(v is None for v in scores):
+            continue
+        judged += 1
+        if scores[0] > scores[1] + 0.03:
+            wins_own += 1
+        elif scores[1] > scores[0] + 0.03:
+            wins_alt += 1
+    return wins_own, wins_alt, judged
+
+
+def video_vote_step(en_path, nl_path, a, b, nl_a):
+    """Fallback for when motion correlation cannot measure a step: let each
+    segment's own frames choose between its offset and its neighbour's.
+
+    Deliberately one-sided — it can only reject a jump, never confirm one,
+    and only on clear evidence: a segment whose own frames would rather live
+    at its neighbour's offset does not exist. A tie proves nothing here: two
+    frames apart in a slow scene look identical, while the audio underneath
+    may still genuinely need the shift. Absence of evidence is not evidence
+    of absence, so ties keep the jump.
+    -> False (phantom) or None (no verdict)
+    """
+    oa, ob = a["offset"], b["offset"]
+    ranges = [(a["track"][0][0] + oa, a["track"][-1][0] + oa, oa, ob),
+              (b["track"][0][0] + ob, b["track"][-1][0] + ob, ob, oa)]
+    for lo, hi, own, alt in ranges:
+        w, l, judged = frame_vote(en_path, nl_path, lo, hi, own, alt, nl_a)
+        if judged >= 4 and l >= 3 and l >= 2 * w:
+            return False
+    return None
+
+
+def video_step(en_path, nl_path, a, b, nl_a=1.0):
+    """Measured offset jump across the boundary between segments a and b.
+
+    Measures left and right separately so a constant AV-sync deviation of the
+    source cancels out. None = neither window size produced a signal.
+    """
+    t_c = (a["track"][-1][0] + 8.0 + b["track"][0][0]) / 2
+    for win in (20.0, 40.0):
+        left = video_offset_side(en_path, nl_path, t_c, a["offset"], -1, win,
+                                 nl_a=nl_a)
+        right = video_offset_side(en_path, nl_path, t_c, b["offset"], +1, win,
+                                  nl_a=nl_a)
+        if left is not None and right is not None:
+            return right - left
+    return None
+
+
+FTOL = 2  # frame tolerance: best match within +-2 frames (absorbs motion
+          # combined with a sub-frame offset deviation)
+
+
+def edge_profile(en_path, nl_path, t0, t1, offset, nl_a=1.0):
+    """Per-frame image similarity between dub and reference at a fixed offset."""
+    if t1 - t0 < 0.2:
+        return [], t0
+    nl, t0c = grab_frames(nl_path, t0 * nl_a, (t1 - t0) * nl_a, VFPS * nl_a)
+    t0c /= nl_a
+    en, _ = grab_frames(en_path, t0c + offset - FTOL / VFPS,
+                        t1 - t0 + 2 * FTOL / VFPS, VFPS)
+    prof = []
+    for i in range(min(len(nl), max(0, len(en) - 2 * FTOL))):
+        a = nl[i]
+        if frame_flat(a):
+            prof.append(None)  # (near) flat frame: no judgement possible
+            continue
+        a = a - a.mean()
+        na = np.linalg.norm(a)
+        best, judged = None, False
+        for b in en[i:i + 2 * FTOL + 1]:
+            if frame_flat(b):
+                continue
+            judged = True
+            b = b - b.mean()
+            v = float((a * b).sum() / (na * np.linalg.norm(b)))
+            best = v if best is None else max(best, v)
+        prof.append(best if judged else None)
+    return prof, t0c
+
+
+SLOT = 0.2  # resolution of the edge assignment (s)
+
+
+def slot_scores(env_nl, env_en, audio_ref, en_path, nl_path, offset,
+                ts, thr, nl_a):
+    """Score per time slot (reference time) for the hypothesis "the dub
+    matches here at this offset". Positive = evidence for (image and/or audio
+    matches), negative = evidence against (image differs, audio differs).
+    0 = neutral (black frame, silence): no evidence either way.
+    """
+    rms_nl, rms_en, floor_nl, floor_en = audio_ref
+    good_thr, bad_thr = thr
+    mid = (good_thr + bad_thr) / 2
+    t_lo = ts[0]
+    prof, t0c = edge_profile(en_path, nl_path, t_lo - offset,
+                             ts[-1] + SLOT - offset, offset, nl_a)
+    scores = np.zeros(len(ts))
+    for k, t in enumerate(ts):
+        s = 0.0
+        i0 = int((t - t0c - offset) * VFPS)
+        vs = [v for v in prof[max(0, i0):i0 + max(1, int(SLOT * VFPS))]
+              if v is not None]
+        if vs:
+            v = max(vs)
+            if v > good_thr:
+                s += min(0.5, 2 * (v - mid))
+            elif v < bad_thr:
+                s -= min(0.5, 2 * (mid - v))
+        t_nl = t - offset
+        if (win_rms(rms_nl, t_nl - 0.75, 1.5) > floor_nl
+                and win_rms(rms_en, t - 0.75, 1.5) > floor_en):
+            a = local_ncc(env_nl, env_en, t_nl - 0.75, offset, win_s=1.5)
+            if a > 0.35:
+                s += 0.4 * min(1.0, (a - 0.35) / 0.4)
+            elif a < 0.05:
+                s -= 0.2
+        scores[k] = s
+    return scores
+
+
+def silence_scores(audio_ref, ts):
+    """Silence is never rewarded, only tolerated.
+
+    Dropping dub audio needs positive evidence that it does not belong there,
+    and "the reference happens to be quiet here" is not that evidence: a dub
+    carries its own performance, and a localised intro can run on past the
+    original's while the original sits on black. Rewarding reference silence
+    threw exactly that tail away. The small constant cost instead makes the
+    optimiser keep dub audio unless both neighbours score genuinely negative
+    — material the reference lacks is already accounted for by the minimum
+    gap at the boundary.
+    """
+    return np.full(len(ts), -0.02)
+
+
+def quiet_cut_bonus(audio_ref, cut_ts, offset):
+    """Bonus for cutting where the dub itself is quiet.
+
+    Once the gap size is fixed by the offset jump, this is what decides where
+    inside the boundary region the seam lands: a seam in a pause is
+    inaudible, one mid-word is not.
+    """
+    rms_nl, _, floor_nl, _ = audio_ref
+    return np.array([0.5 if win_rms(rms_nl, t - offset - 0.15, 0.3)
+                     < 4 * floor_nl else 0.0 for t in cut_ts])
+
+
+def assign_boundary(env_nl, env_en, audio_ref, en_path, nl_path, a, b,
+                    thr, nl_a):
+    """Optimal assignment around a boundary: A until k1, silence, B from k2.
+
+    Picks the two cut points that maximise the total evidence score —
+    symmetric and free of ordering effects. a or b may be None (outer edge:
+    only one side + silence).
+
+    A positive offset jump means the reference carries material the dub does
+    not have, so the cut points must lie at least the jump apart. Any closer
+    and B starts reading dub audio that A has already played: the same words
+    render twice, which is plainly audible. Exactly the jump apart keeps the
+    dub audio seamless across the boundary. (In dub time the rule is simply
+    "the two ranges must not overlap"; the reference gap absorbs the jump.)
+    """
+    gap_min = max(0.0, b["offset"] - a["offset"]) if a and b else 0.0
+    core_a = a["track"][-1][0] + 8.0 + a["offset"] if a else None
+    core_b = b["track"][0][0] + b["offset"] if b else None
+    lo = (core_a - 3.0) if a else max(0.0, b["offset"], core_b - 10.0)
+    hi = (core_b + 3.0 + gap_min) if b else core_a + 10.0
+    if b:
+        lo = max(lo, b["offset"])  # dub time >= 0
+    ts = np.arange(lo, hi, SLOT)
+    m = int(np.ceil(gap_min / SLOT - 1e-9))
+    if len(ts) < m + 2:
+        return (a["nl_hi"] if a else None), (b["nl_lo"] if b else None)
+    sil = silence_scores(audio_ref, ts)
+    s_a = (slot_scores(env_nl, env_en, audio_ref, en_path, nl_path,
+                       a["offset"], ts, thr, nl_a) if a else None)
+    s_b = (slot_scores(env_nl, env_en, audio_ref, en_path, nl_path,
+                       b["offset"], ts, thr, nl_a) if b else None)
+    n = len(ts)
+    # cum_a[k] = sum of A scores before k; cum_s same for silence;
+    # suf_b[k] = sum of B scores from k onwards
+    cum_a = np.concatenate([[0], np.cumsum(s_a)]) if a else np.zeros(n + 1)
+    cum_s = np.concatenate([[0], np.cumsum(sil)])
+    suf_b = (np.concatenate([np.cumsum(s_b[::-1])[::-1], [0]]) if b
+             else np.zeros(n + 1))
+    # maximise cum_a[k1] + (cum_s[k2]-cum_s[k1]) + suf_b[k2] over k1 <= k2-m,
+    # plus a bonus for seams that land in a pause in the dub
+    cut_ts = lo + np.arange(n + 1) * SLOT
+    bonus_a = (quiet_cut_bonus(audio_ref, cut_ts, a["offset"]) if a
+               else np.zeros(n + 1))
+    bonus_b = (quiet_cut_bonus(audio_ref, cut_ts, b["offset"]) if b
+               else np.zeros(n + 1))
+    left = cum_a[:n + 1] - cum_s[:n + 1] + bonus_a
+    best_left = np.maximum.accumulate(left)
+    if m:
+        shifted = np.full(n + 1, -np.inf)
+        shifted[m:] = best_left[:n + 1 - m]
+    else:
+        shifted = best_left
+    total = shifted + cum_s + suf_b + bonus_b
+    k2 = int(np.argmax(total))
+    k1 = int(np.argmax(left[:k2 - m + 1]))
+    t1 = lo + k1 * SLOT
+    t2 = lo + k2 * SLOT
+    return (t1 - a["offset"] if a else None), (t2 - b["offset"] if b else None)
+
+
+def calibrate_video_thr(en_path, nl_path, segs, nl_a):
+    """Calibrate the image thresholds on proven-matching spots: with lower
+    source quality (crop, watermark, VHS noise) the achievable NCC is lower."""
+    baseline = []
+    for s in sorted(segs, key=lambda s: -len(s["track"]))[:3]:
+        mid = s["track"][len(s["track"]) // 2][0]
+        prof, _ = edge_profile(en_path, nl_path, mid, mid + 4.0,
+                               s["offset"], nl_a)
+        baseline += [v for v in prof if v is not None]
+    if not baseline:
+        return (0.7, 0.5)
+    good_thr = max(0.45, 0.75 * float(np.median(baseline)))
+    print(f"      image baseline: median NCC {np.median(baseline):.2f} "
+          f"-> thresholds good>{good_thr:.2f} bad<{0.65 * good_thr:.2f}")
+    return (good_thr, 0.65 * good_thr)
+
+
+def refine_edges(env_nl, env_en, audio_ref, en_path, nl_path, segs,
+                 nl_dur, en_dur, nl_a=1.0, thr=(0.7, 0.5)):
+    """Determine all segment edges via evidence optimisation (image + audio)."""
+    pairs = [(None, segs[0])] + list(zip(segs, segs[1:])) + [(segs[-1], None)]
+    for a, b in pairs:
+        old = (a["nl_hi"] if a else None, b["nl_lo"] if b else None)
+        hi_a, lo_b = assign_boundary(env_nl, env_en, audio_ref, en_path,
+                                     nl_path, a, b, thr, nl_a)
+        if a:
+            a["nl_hi"] = min(max(hi_a, a["track"][0][0] + 2.0),
+                             nl_dur, en_dur - a["offset"])
+            if abs(a["nl_hi"] - old[0]) > 0.1:
+                print(f"      edge refined: segment end DUB {old[0]:.2f}s "
+                      f"-> {a['nl_hi']:.2f}s ({a['nl_hi'] - old[0]:+.2f}s)")
+        if b:
+            b["nl_lo"] = max(min(lo_b, b["track"][-1][0] + 6.0), 0.0,
+                             -b["offset"])
+            if abs(b["nl_lo"] - old[1]) > 0.1:
+                print(f"      edge refined: segment start DUB {old[1]:.2f}s "
+                      f"-> {b['nl_lo']:.2f}s ({b['nl_lo'] - old[1]:+.2f}s)")
+    # Safety net, whatever the clamps above did: consecutive segments must
+    # never read overlapping dub time, or that audio renders twice. Meeting
+    # in the middle keeps the dub seamless and lets the reference gap absorb
+    # the offset jump.
+    for x, y in zip(segs, segs[1:]):
+        if y["nl_lo"] < x["nl_hi"] - 1e-6:
+            print(f"      boundary pulled apart: would have replayed "
+                  f"{1000 * (x['nl_hi'] - y['nl_lo']):.0f}ms of dub audio")
+            x["nl_hi"] = y["nl_lo"] = (x["nl_hi"] + y["nl_lo"]) / 2
+    return [s for s in segs if s["nl_hi"] - s["nl_lo"] > 1.0]
+
+
+def merge_pair(segs, i):
+    track = np.vstack([segs[i]["track"], segs[i + 1]["track"]])
+    track = track[np.argsort(track[:, 0])]
+    segs[i] = {"offset": wmedian(track[:, 1], track[:, 2]), "track": track}
+    del segs[i + 1]
+
+
+def merge_short(segs, min_points=5):
+    """Merge segments with too little evidence into the nearest neighbour.
+
+    A claim that the offset briefly jumps and immediately jumps back needs
+    solid evidence; fewer than min_points fine measurements (~10s) is almost
+    always envelope noise in dialogue.
+    """
+    changed = True
+    while changed and len(segs) > 1:
+        changed = False
+        for i, s in enumerate(segs):
+            if len(s["track"]) >= min_points:
+                continue
+            cands = [j for j in (i - 1, i + 1) if 0 <= j < len(segs)]
+            j = min(cands, key=lambda j: abs(segs[j]["offset"] - s["offset"]))
+            merge_pair(segs, min(i, j))
+            changed = True
+            break
+    return segs
+
+
+def video_arbitrate(en_path, nl_path, segs, min_step=0.08, nl_a=1.0):
+    """Have the video confirm every proposed offset jump >= min_step.
+
+    Audio envelopes can produce phantom jumps in dialogue-heavy stretches;
+    the frames do not lie (except below ~2 frames of quantisation, hence
+    min_step). Jump not confirmed -> merge the segments.
+    """
+    i = 0
+    while i + 1 < len(segs):
+        step = segs[i + 1]["offset"] - segs[i]["offset"]
+        if abs(step) < min_step:
+            i += 1
+            continue
+        meas = video_step(en_path, nl_path, segs[i], segs[i + 1], nl_a)
+        if meas is not None:
+            reject = (abs(meas) < 0.4 * abs(step)
+                      or np.sign(meas) != np.sign(step))
+            tag = f"measured {meas:+.3f}s"
+        else:
+            # motion correlation could not measure it: fall back to a direct
+            # head-to-head frame vote, which still works in quiet scenes
+            reject = video_vote_step(en_path, nl_path, segs[i],
+                                     segs[i + 1], nl_a) is False
+            tag = "frame vote" if reject else "undecided (static) — kept"
+        if reject:
+            print(f"      video rejects jump {step:+.3f}s ({tag}) -> merged")
+            merge_pair(segs, i)
+            i = max(0, i - 1)
+        else:
+            print(f"      video confirms jump {step:+.3f}s ({tag})")
+            i += 1
+    return segs
+
+
+def mux_output(en_path, ac3_path, out_path, nl_lang, nl_title=None,
+               en_title=None, en_lang=None, dub_first=False):
+    """Mux the reference source + synced dub audio into a single MKV.
+
+    All original streams (video, audio, subtitles, attachments) are copied;
+    the dub is added as an extra audio stream. Titles/languages are
+    configurable, e.g. dub "RTL4 (Olav Mol - Allard Kalff)" / nld and
+    reference "FX" / zxx (no linguistic content) for a clean sports feed.
+
+    Without a title only the language tag is written; the player then decides
+    what to show.
+    """
+    r = run(["ffprobe", "-v", "error", "-show_entries",
+             "stream=index,codec_type:stream_tags=language,title",
+             "-of", "json", en_path])
+    streams = json.loads(r.stdout)["streams"]
+    audio = [s for s in streams if s.get("codec_type") == "audio"]
+    n_audio = len(audio)
+    # dub_first puts the dub in front and makes it the default track, for
+    # collections watched primarily in the dub language
+    a_maps = (["-map", "1:a", "-map", "0:a"] if dub_first
+              else ["-map", "0:a", "-map", "1:a"])
+    dub_i, ref_i = (0, 1) if dub_first else (n_audio, 0)
+    cmd = ["ffmpeg", "-v", "error", "-y", "-i", en_path, "-i", ac3_path,
+           "-map", "0:v", *a_maps, "-map", "0:s?", "-map", "0:t?",
+           "-c", "copy"]
+    if en_lang:
+        cmd += [f"-metadata:s:a:{ref_i}", f"language={en_lang}"]
+    elif audio and audio[0].get("tags", {}).get("language", "und") in ("", "und"):
+        cmd += [f"-metadata:s:a:{ref_i}", "language=eng"]  # assume EN reference
+    if en_title:
+        cmd += [f"-metadata:s:a:{ref_i}", f"title={en_title}"]
+    cmd += [f"-metadata:s:a:{dub_i}", f"language={nl_lang}"]
+    if nl_title:
+        cmd += [f"-metadata:s:a:{dub_i}", f"title={nl_title}"]
+    for i in range(n_audio + 1):
+        want = "default" if i == (dub_i if dub_first else ref_i) else "0"
+        cmd += [f"-disposition:a:{i}", want]
+    cmd += [out_path]
+    run(cmd)
+
+
+def decode_full(src, atempo=None, astream=0, channels=None):
+    """Full-quality audio as float32 (samples, channels) @ 48kHz."""
+    if channels is None:
+        r = run(["ffprobe", "-v", "error", "-select_streams", f"a:{astream}",
+                 "-show_entries", "stream=channels", "-of", "csv=p=0", src])
+        channels = int(r.stdout.decode().strip().strip(",").split(",")[0] or 2)
+    af = ["-af", f"atempo={atempo:.8f}"] if atempo else []
+    p = subprocess.run(["ffmpeg", "-v", "error", "-i", src,
+                        "-map", f"0:a:{astream}", "-vn", "-ac", str(channels),
+                        "-ar", str(OUT_SR), *af, "-f", "f32le", "-"],
+                       check=True, capture_output=True)
+    x = np.frombuffer(p.stdout, dtype=np.float32)
+    return x.reshape(-1, channels), channels
+
+
+def fill_gaps(out_audio, en_audio, en_silent):
+    """Fill stretches without dub audio using the original reference audio.
+
+    The inserts are scaled to the loudness ratio between both tracks
+    (measured over the covered parts) so no volume jumps occur at
+    bumpers/outro.
+    """
+    n = min(len(out_audio), len(en_audio))
+    sub = slice(0, n, 97)  # subsample for the level measurement
+    o, e = out_audio[sub].mean(axis=1), en_audio[sub].mean(axis=1)
+    covered = np.abs(o) > 1e-4
+    gain = 1.0
+    if covered.sum() > OUT_SR // 97:
+        rms_nl = np.sqrt((o[covered] ** 2).mean())
+        rms_en = np.sqrt((e[covered] ** 2).mean()) + 1e-9
+        gain = float(np.clip(rms_nl / rms_en, 0.5, 2.0))
+    fade = int(FADE_S * OUT_SR)
+    for a, b in en_silent:
+        i0, i1 = int(a * OUT_SR), min(int(b * OUT_SR), n)
+        if i1 - i0 < fade:
+            continue
+        chunk = en_audio[i0:i1] * gain
+        k = min(fade, (i1 - i0) // 2)
+        chunk[:k] *= np.linspace(0, 1, k)[:, None]
+        chunk[-k:] *= np.linspace(1, 0, k)[:, None]
+        out_audio[i0:i1] = chunk
+    return gain
+
+
+def render(segments, nl_audio, en_dur):
+    """Place the dub audio per segment onto the reference timeline."""
+    out = np.zeros((int(en_dur * OUT_SR), nl_audio.shape[1]), dtype=np.float32)
+    fade = int(FADE_S * OUT_SR)
+    for seg in segments:
+        e0, e1, off = seg["ref_start"], seg["ref_end"], seg["offset"]
+        n0 = int(round((e0 - off) * OUT_SR))
+        d0 = int(round(e0 * OUT_SR))
+        n = min(int(round((e1 - e0) * OUT_SR)), len(nl_audio) - n0, len(out) - d0)
+        if n0 < 0:
+            d0 -= n0
+            n += n0
+            n0 = 0
+        if n <= 0:
+            continue
+        chunk = nl_audio[n0:n0 + n].copy()
+        k = min(fade, n // 2)
+        chunk[:k] *= np.linspace(0, 1, k)[:, None]
+        chunk[-k:] *= np.linspace(1, 0, k)[:, None]
+        out[d0:d0 + n] = chunk
+    return out
+
+
+def enforce_dub_continuity(segments):
+    """Last guard on the finished plan: consecutive segments must not read
+    overlapping dub time, or that audio is rendered — and heard — twice.
+
+    This deliberately runs on `segments`, the plan render() actually uses,
+    rather than on the working edges: the per-segment AV-sync refinement
+    shifts each offset independently and can silently re-open an overlap that
+    was closed earlier. Meeting in the middle keeps the dub seamless and lets
+    the reference gap absorb the difference.
+
+    Worth having even though the boundary optimiser already forbids overlap:
+    this failure is inaudible to the verification pass (which only checks
+    whether audio sits at the right place, not whether it occurs twice), so
+    without a guard it can only be caught by ear.
+    """
+    fixed = []
+    for x, y in zip(segments, segments[1:]):
+        x_end = x["ref_end"] - x["offset"]        # in dub time
+        y_start = y["ref_start"] - y["offset"]
+        if y_start < x_end - 0.02:
+            overlap = x_end - y_start
+            mid = (x_end + y_start) / 2
+            x["ref_end"] = mid + x["offset"]
+            y["ref_start"] = mid + y["offset"]
+            fixed.append(round(overlap, 3))
+            print(f"      guard: boundary pulled apart — {1000 * overlap:.0f}ms "
+                  f"of dub audio would have played twice")
+    return fixed
+
+
+def verify(out_audio, env_en, skip_ranges=None):
+    """Residual offsets of the rendered track against the reference (~0 expected).
+
+    Windows inside skip_ranges (stretches filled with --fill: copied reference
+    audio that matches perfectly by definition) do not count.
+    """
+    mono = out_audio.mean(axis=1)
+    mono16 = resample_poly(mono, SR, OUT_SR).astype(np.float32)
+    tmp_env = onset_envelope_from_signal(mono16)
+    rows = offset_curve(tmp_env, env_en)
+    conf = rows[(rows[:, 3] > MARGIN_MIN) & (rows[:, 2] > PEAK_MIN)]
+    if skip_ranges is not None and len(conf):
+        mid = conf[:, 0] + WIN_S / 2
+        keep = np.ones(len(conf), dtype=bool)
+        for a, b in skip_ranges:
+            keep &= ~((mid > a) & (mid < b))
+        conf = conf[keep]
+    res = conf[:, 1] - conf[:, 0]
+    return conf, res
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("dub", help="dub file (the audio to be synced)")
+    ap.add_argument("ref", help="reference file (video that stays intact)")
+    ap.add_argument("-o", "--output", default=None,
+                    help="output: .mkv (reference + dub track muxed, default) "
+                         "or .ac3 (only the synced dub track)")
+    ap.add_argument("-b", "--bitrate", default="384k")
+    ap.add_argument("--report", default=None, help="path for the JSON report")
+    ap.add_argument("--match", choices=("audio", "video"), default="audio",
+                    help="matching signal: 'audio' (onset envelopes; series/"
+                         "films) or 'video' (motion envelopes; sports/races "
+                         "where the audio is too monotonous and both sources "
+                         "share the same world feed)")
+    ap.add_argument("--fill", action="store_true",
+                    help="fill stretches without dub audio (bumpers, "
+                         "eyecatchers, outro) with the original audio from "
+                         "the reference file, at a matching volume")
+    ap.add_argument("--dub-title", "--nl-title", default=None,
+                    help='track name for the dub stream, e.g. '
+                         '"RTL4 (Olav Mol - Allard Kalff)". Default: the '
+                         "language's own name (nld -> Nederlands)")
+    ap.add_argument("--dub-lang", "--nl-lang", default="nld",
+                    help="language code for the dub stream (ISO 639-2); also "
+                         "picks the dub stream from a multi-track file and "
+                         "names the output, default nld")
+    ap.add_argument("--ref-title", "--en-title", default=None,
+                    help='track name for the reference audio stream, e.g. "FX"')
+    ap.add_argument("--ref-lang", "--en-lang", default=None,
+                    help="language code for the reference stream, e.g. zxx "
+                         "(no linguistic content) for a clean FX feed")
+    ap.add_argument("--dub-default", action="store_true",
+                    help="put the dub track first and mark it default in the "
+                         "muxed MKV (for collections watched in the dub "
+                         "language)")
+    ap.add_argument("--dub-track", "--nl-track", type=int, default=None,
+                    help="audio stream index (0-based) of the dub inside the "
+                         "dub file; default: the stream tagged nld/dut, "
+                         "otherwise the first one")
+    ap.add_argument("--speed", type=float, default=None,
+                    help="force the speed factor (t_ref = offset + speed * "
+                         "t_dub), e.g. 1.042709 for PAL speedup; "
+                         "default: detect automatically")
+    args = ap.parse_args()
+
+    dub_lang = args.dub_lang.lower()
+    dub_title = args.dub_title or lang_title(dub_lang)
+    out = (args.output
+           or os.path.splitext(args.ref)[0] + f".{dub_lang}-sync.mkv")
+    do_mux = not out.lower().endswith(".ac3")
+    tmp = tempfile.mkdtemp(prefix="dubtail-")
+    nl_wav, en_wav = os.path.join(tmp, "nl.wav"), os.path.join(tmp, "en.wav")
+    ac3_out = os.path.join(tmp, "dub-sync.ac3") if do_mux else out
+
+    print("[1/6] extracting audio...")
+    if args.dub_track is not None:
+        nl_astream = args.dub_track
+    else:
+        variants = lang_variants(dub_lang)
+        nl_astream, lang, n_streams = pick_audio_stream(args.dub, variants)
+        if n_streams > 1:
+            print(f"      dub file has {n_streams} audio streams -> "
+                  f"stream {nl_astream}"
+                  + (f" (language={lang})" if lang else
+                     f" (no {dub_lang} tag found)"))
+    extract_wav(args.dub, nl_wav, astream=nl_astream)
+    extract_wav(args.ref, en_wav)
+    en_dur = media_duration(args.ref)
+
+    print("[2/6] computing offset curve...")
+    aud_nl, aud_en = onset_envelope(nl_wav), onset_envelope(en_wav)
+    if args.match == "video":
+        print("      matching on video (motion envelopes)...")
+        env_nl0 = motion_envelope_full(args.dub)
+        env_nl, env_en = env_nl0, motion_envelope_full(args.ref)
+    else:
+        env_nl, env_en = aud_nl, aud_en
+    rows = offset_curve(env_nl, env_en)
+
+    # speed correction, iterative: first the coarse factor (forced via
+    # --speed, or probe: fps ratios + grid scan), then residual drift via
+    # regression; t_en = o + f*t_nl -> atempo *= 1/f
+    atempo, speed = None, 1.0
+    forced = args.speed
+    for _ in range(3):
+        n_conf = int(((rows[:, 3] > MARGIN_MIN)
+                      & (rows[:, 2] > PEAK_MIN)).sum()) if len(rows) else 0
+        if forced is not None:
+            f, how, forced = forced, "forced via --speed", None
+        elif n_conf >= 6:
+            f = detect_speed(rows)
+            how = "regression"
+        else:
+            f, counts = probe_speed(env_nl, env_en,
+                                    video_fps(args.dub), video_fps(args.ref))
+            how = f"probe, top-3 {counts}"
+        if abs(f - 1.0) <= SPEED_TOL:
+            break
+        speed *= f
+        atempo = 1.0 / speed
+        print(f"[3/6] speed difference {100 * (f - 1):+.3f}% ({how}) "
+              f"-> atempo={atempo:.6f}, re-analysing...")
+        extract_wav(args.dub, nl_wav, atempo=atempo, astream=nl_astream)
+        aud_nl = onset_envelope(nl_wav)
+        env_nl = (stretch_env(env_nl0, 1.0 / atempo)
+                  if args.match == "video" else aud_nl)
+        rows = offset_curve(env_nl, env_en)
+    if atempo is None:
+        print(f"[3/6] no speed difference (deviation {100 * (speed - 1):+.4f}%)")
+
+    conf = rows[(rows[:, 3] > MARGIN_MIN) & (rows[:, 2] > PEAK_MIN)]
+    if len(conf) < 3:
+        sys.exit("too few reliable matches — are these the same episodes?")
+    plateaus = split_plateaus(conf)
+    print(f"[4/6] {len(plateaus)} coarse segment(s), fine analysis on micro-cuts...")
+
+    nl_dur = len(env_nl) / FRATE
+    segs = []
+    exts = [(p[0][0], p[-1][0] + WIN_S) for p in plateaus]
+    for i, plat in enumerate(plateaus):
+        base = wmedian(plat[:, 1] - plat[:, 0], plat[:, 3])
+        # also scan the gaps before and after this plateau at the same offset:
+        # speech-only stretches (intro voice-over!) miss the coarse threshold
+        # but often do match on the fine pass
+        t_lo = exts[i - 1][1] if i else 0.0
+        t_hi = exts[i + 1][0] if i + 1 < len(plateaus) else nl_dur
+        track = fine_track(env_nl, env_en, max(0.0, t_lo), t_hi, base)
+        for piece in split_gaps(track):
+            if len(piece) >= 3:
+                segs.extend({"offset": off, "track": sub}
+                            for sub, off in split_fine(piece))
+    segs.sort(key=lambda s: s["track"][0][0])
+    segs = merge_weak_splits(env_nl, env_en, segs)
+    segs = merge_short(segs)
+    segs = chain_filter(segs)
+    nl_a = atempo or 1.0  # dub file time = analysis time * nl_a
+    video_ok = has_video(args.dub) and has_video(args.ref)
+    if video_ok:
+        global CMP_ASPECT
+        aspects = (display_aspect(args.dub), display_aspect(args.ref))
+        if abs(aspects[0] - aspects[1]) > 0.05:
+            CMP_ASPECT = min(aspects)
+            print(f"      aspect ratios {aspects[0]:.2f} vs {aspects[1]:.2f} "
+                  f"-> comparing at {CMP_ASPECT:.2f} (center-crop)")
+        segs = video_arbitrate(args.ref, args.dub, segs, nl_a=nl_a)
+        segs = merge_weak_splits(env_nl, env_en, segs)
+    for s in segs:
+        s["nl_lo"], s["nl_hi"] = s["track"][0][0], s["track"][-1][0] + 8.0
+
+    # extend the outer edges while the audio genuinely matches
+    for i, s in enumerate(segs):
+        off = s["offset"]
+        prev_hi = segs[i - 1]["nl_hi"] if i else 0.0
+        s["nl_lo"] = extend_edge(env_nl, env_en, off, s["nl_lo"], -1,
+                                 max(prev_hi, -off))
+        nxt_lo = segs[i + 1]["nl_lo"] if i + 1 < len(segs) else nl_dur
+        s["nl_hi"] = min(extend_edge(env_nl, env_en, off, s["nl_hi"] - 4.0, +1,
+                                     min(nxt_lo, nl_dur, en_dur - off) - 4.0) + 4.0,
+                         nl_dur, en_dur - off)
+
+    if not segs:
+        sys.exit("no usable segments found — are these the same episodes?")
+
+    # cut points between consecutive segments
+    for a, b in zip(segs, segs[1:]):
+        t_c = find_boundary(env_nl, env_en, a["offset"], b["offset"],
+                            a["nl_hi"] - 4.0, b["nl_lo"] + 4.0)
+        a["nl_hi"], b["nl_lo"] = t_c, t_c
+
+    if video_ok:
+        rms_nl, rms_en = rms_track(nl_wav), rms_track(en_wav)
+        audio_ref = (rms_nl, rms_en, rms_floor(rms_nl), rms_floor(rms_en))
+        thr = calibrate_video_thr(args.ref, args.dub, segs, nl_a)
+        segs = refine_edges(aud_nl, aud_en, audio_ref, args.ref, args.dub,
+                            segs, nl_dur, en_dur, nl_a, thr)
+
+    if args.match == "video":
+        # video determines the boundaries, but the dub source may have its own
+        # AV sync: refine per segment the offset at which the AUDIO matches
+        print("      refining audio offset per segment (source AV sync)...")
+        deltas = []
+        for s in segs:
+            pts = [r for t in np.arange(s["nl_lo"], s["nl_hi"] - 8.0, 2.0)
+                   if (r := local_offset(aud_nl, aud_en, t, s["offset"],
+                                         search_s=0.8)) and r[1] > 0.25]
+            if len(pts) >= 5:
+                arr = np.array(pts)
+                d = wmedian(arr[:, 0], arr[:, 1]) - s["offset"]
+                if abs(d) <= 0.7:
+                    s["audio_offset"] = s["offset"] + d
+                    deltas.append(d)
+        med = float(np.median(deltas)) if deltas else 0.0
+        print(f"      AV-sync delta: median {1000 * med:+.0f}ms "
+              f"({len(deltas)}/{len(segs)} segments measured)")
+        for s in segs:
+            s.setdefault("audio_offset", s["offset"] + med)
+
+    segments = [{"ref_start": s["nl_lo"] + s["offset"],
+                 "ref_end": s["nl_hi"] + s["offset"],
+                 "offset": s.get("audio_offset", s["offset"])} for s in segs]
+    overlaps_fixed = enforce_dub_continuity(segments)
+
+    print("      segment overview (reference timeline):")
+    for i, s in enumerate(segments, 1):
+        print(f"        {i}: {s['ref_start']:8.2f}s - {s['ref_end']:8.2f}s  "
+              f"offset {s['offset']:+8.3f}s")
+
+    def gaps(ranges, total, min_gap=0.5):
+        edges = [(0.0, ranges[0][0])]
+        edges += [(a[1], b[0]) for a, b in zip(ranges, ranges[1:])]
+        edges.append((ranges[-1][1], total))
+        return [(a, b) for a, b in edges if b - a >= min_gap]
+
+    nl_dropped = gaps([(s["ref_start"] - s["offset"], s["ref_end"] - s["offset"])
+                       for s in segments], nl_dur)
+    en_silent = gaps([(s["ref_start"], s["ref_end"]) for s in segments], en_dur)
+    if nl_dropped:
+        print("      dropped dub material (no match in reference — "
+              "bumpers/leaders):")
+        for a, b in nl_dropped:
+            print(f"        DUB {a:8.2f}s - {b:8.2f}s  ({b - a:5.1f}s)")
+    if en_silent:
+        print("      reference without dub audio (silence on the dub track):")
+        for a, b in en_silent:
+            print(f"        REF {a:8.2f}s - {b:8.2f}s  ({b - a:5.1f}s)")
+
+    print("[5/6] rendering dub audio and encoding AC3...")
+    nl_audio, ch = decode_full(args.dub, atempo=atempo, astream=nl_astream)
+    out_audio = render(segments, nl_audio, en_dur)
+    del nl_audio  # 2h+ races: ~3GB per track, make room for the reference decode
+    fill_gain = None
+    if args.fill and en_silent:
+        en_audio, _ = decode_full(args.ref, channels=ch)
+        fill_gain = fill_gaps(out_audio, en_audio, en_silent)
+        total = sum(b - a for a, b in en_silent)
+        print(f"      filled {len(en_silent)} gap(s) ({total:.1f}s) with "
+              f"original audio (gain {20 * np.log10(fill_gain):+.1f} dB)")
+    raw = os.path.join(tmp, "out.f32")
+    out_audio.tofile(raw)
+    run(["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", str(OUT_SR),
+         "-ch_layout", "stereo" if ch == 2 else f"{ch}c", "-i", raw,
+         "-c:a", "ac3", "-b:a", args.bitrate, ac3_out])
+    if do_mux:
+        label = f"'{dub_title}', {dub_lang}" if dub_title else dub_lang
+        print(f"      muxing: reference + dub track ({label}) -> MKV...")
+        mux_output(args.ref, ac3_out, out, dub_lang, dub_title,
+                   args.ref_title, args.ref_lang, args.dub_default)
+
+    print("[6/6] verifying..." + (" (filled stretches excluded)"
+                                  if fill_gain else ""))
+    vconf, res = verify(out_audio, aud_en,
+                        en_silent if fill_gain else None)
+    plaus = np.abs(res) < 1.0  # >1s = window matched elsewhere (repeated music)
+    ok = np.abs(res[plaus]) < 0.05
+    if len(res):
+        print(f"      {ok.sum()}/{plaus.sum()} reliable windows within 50ms "
+              f"(max residual {np.abs(res[plaus]).max() * 1000:.0f}ms)")
+        for r in vconf[~plaus]:
+            print(f"      note: window at {r[0]:.0f}s matched elsewhere "
+                  f"({r[1] - r[0]:+.1f}s) — worth a separate check")
+    else:
+        print("      no reliable verification windows")
+
+    # Independent continuity check on the final plan. The residual test above
+    # cannot see a doubled or dropped stretch (it only asks whether audio sits
+    # at the right place), so verify dub time is covered monotonically, once.
+    dub_spans = sorted((s["ref_start"] - s["offset"], s["ref_end"] - s["offset"])
+                       for s in segments)
+    dup = [round(a_end - b_start, 3)
+           for (a_start, a_end), (b_start, b_end)
+           in zip(dub_spans, dub_spans[1:]) if b_start < a_end - 0.02]
+    if dup:
+        print(f"      WARNING: {len(dup)} dub overlap(s) survived to output "
+              f"({', '.join(f'{d*1000:.0f}ms' for d in dup)}) — audio plays "
+              f"twice; this is a bug, please report the source pair")
+    elif overlaps_fixed:
+        print(f"      continuity: {len(overlaps_fixed)} boundary overlap(s) "
+              f"corrected before render, output is clean")
+    else:
+        print("      continuity: dub audio rendered once, no overlaps")
+
+    report = {"dub": args.dub, "ref": args.ref, "output": out,
+              "dub_lang": dub_lang, "dub_title": dub_title,
+              "speed_factor": speed, "atempo_applied": atempo,
+              "segments": segments,
+              "dub_dropped": [[round(a, 2), round(b, 2)] for a, b in nl_dropped],
+              "ref_silent": [[round(a, 2), round(b, 2)] for a, b in en_silent],
+              "filled_from_ref": bool(args.fill and en_silent),
+              "fill_gain": fill_gain,
+              "verify_windows_ok": int(ok.sum()) if len(res) else 0,
+              "verify_windows_total": int(plaus.sum()) if len(res) else 0,
+              "verify_anomalies": [[float(r[0]), float(r[1] - r[0])]
+                                   for r in vconf[~plaus]] if len(res) else [],
+              "overlaps_corrected": overlaps_fixed,
+              "dub_overlaps_remaining": dup}
+    rp = args.report or os.path.splitext(out)[0] + ".report.json"
+    with open(rp, "w") as f:
+        json.dump(report, f, indent=2)
+    print(f"\ndone: {out}\nreport: {rp}")
+
+
+if __name__ == "__main__":
+    main()
