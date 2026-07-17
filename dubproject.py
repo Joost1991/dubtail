@@ -14,7 +14,8 @@ project.json:
                                 // "episode": match SxxEyy in both names
     "options": {                // passed through to dubtail
       "match": "audio", "fill": false, "dub_lang": "nld",
-      "dub_title": null, "ref_lang": null, "ref_title": null, "speed": null
+      "dub_title": null, "ref_lang": null, "ref_title": null, "speed": null,
+      "dub_track": null, "ref_track": null
     },
     "dub_default": true,        // dub track first + default in the MKV
     "trim_intro": true,         // cut the reference head before the first
@@ -66,28 +67,62 @@ def episode_key(name):
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
-class Prober:
-    """Cached envelope extraction + correlation counting for pairing."""
+def dub_stream(path, dub_lang, opts):
+    """The dub stream dubtail will use for this file, given the project."""
+    t = opts.get("dub_track")
+    if t is not None:
+        return int(t)
+    return dt.pick_audio_stream(path, dt.lang_variants(dub_lang))[0]
 
-    def __init__(self):
+
+def ref_stream(path, opts):
+    """The reference stream dubtail will use, given the project."""
+    t = opts.get("ref_track")
+    if t is not None:
+        return int(t)
+    return dt.pick_ref_stream(path, opts.get("ref_lang"))[0]
+
+
+class Prober:
+    """Cached envelope extraction + correlation counting for pairing.
+
+    Both sides read the stream dubtail will use when it runs the pair, rather
+    than whichever comes first. Probing a stream the sync then ignores decides
+    the pairing on audio that plays no part in it — an F1 reference carrying
+    the broadcaster's commentary next to the world feed is exactly that case.
+    Project-level options only: per-dub overrides are not known until a pair
+    exists, and pairing is what creates one.
+    """
+
+    def __init__(self, dub_lang="nld", opts=None):
         self.tmp = tempfile.mkdtemp(prefix="dubproject-")
         self.cache = {}
+        self.dub_lang = dub_lang
+        self.opts = opts or {}
 
-    def env(self, path):
-        if path not in self.cache:
+    def env(self, path, astream=0):
+        key = (path, astream)          # a file can be probed on either stream
+        if key not in self.cache:
             wav = os.path.join(self.tmp, f"{len(self.cache)}.wav")
-            dt.extract_wav(path, wav)
-            self.cache[path] = dt.onset_envelope(wav)
+            dt.extract_wav(path, wav, astream=astream)
+            self.cache[key] = dt.onset_envelope(wav)
             os.unlink(wav)
-        return self.cache[path]
+        return self.cache[key]
+
+    def dub_env(self, path):
+        return self.env(path, dub_stream(path, self.dub_lang, self.opts))
+
+    def ref_env(self, path):
+        return self.env(path, ref_stream(path, self.opts))
 
     def count(self, dub, ref):
         """Reliable correlation windows between a dub and a reference,
         best over common speed factors (PAL and friends)."""
-        e_ref = self.env(ref)
+        e_ref = self.ref_env(ref)
         best = 0
+        e_dub = self.dub_env(dub)
         for f in SPEED_CANDIDATES:
-            e = dt.stretch_env(self.env(dub), f) if f != 1.0 else self.env(dub)
+            e = dt.stretch_env(e_dub, f) if f != 1.0 else e_dub
             rows = dt.offset_curve(e, e_ref, step_s=30.0)
             if len(rows):
                 m = (rows[:, 3] > dt.MARGIN_MIN) & (rows[:, 2] > dt.PEAK_MIN)
@@ -95,7 +130,7 @@ class Prober:
         return best
 
 
-def pair_files(refs, dubs, mode):
+def pair_files(refs, dubs, mode, dub_lang="nld", opts=None):
     """-> (pairs [(dub, ref)], unmatched_refs, unmatched_dubs)"""
     pairs = []
     if mode == "episode":
@@ -107,7 +142,7 @@ def pair_files(refs, dubs, mode):
         rest_r = [r for r in refs if r not in {p[1] for p in pairs}]
         return pairs, rest_r, list(by_key.values())
 
-    prober = Prober()
+    prober = Prober(dub_lang, opts)
     free = list(dubs)
     rest_r = []
     for r in refs:
@@ -129,22 +164,20 @@ def pair_files(refs, dubs, mode):
     return pairs, rest_r, free
 
 
-def verify_offset(output, ref, dub_lang, expected):
+def verify_offset(output, ref, dub_lang, expected, opts=None):
     """Correlate the dub track of a finished file against the reference;
-    the offset must equal `expected` (the trim point). -> max deviation (s)"""
+    the offset must equal `expected` (the trim point). -> max deviation (s)
+
+    The reference side is read on the stream dubtail synced against, not on
+    whichever comes first: measuring against audio the sync never saw answers
+    a question nobody asked.
+    """
     tmp = tempfile.mkdtemp(prefix="dubverify-")
-    streams = json.loads(dt.run(
-        ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
-         "stream=index:stream_tags=language", "-of", "json", output]).stdout)
-    idx = 0
-    variants = dt.lang_variants(dub_lang)
-    for i, s in enumerate(streams["streams"]):
-        if s.get("tags", {}).get("language", "").lower() in variants:
-            idx = i
-            break
+    # the dub track inside the output, which dubtail tagged with dub_lang
+    idx = dt.pick_audio_stream(output, dt.lang_variants(dub_lang))[0]
     w_out, w_ref = os.path.join(tmp, "o.wav"), os.path.join(tmp, "r.wav")
     dt.extract_wav(output, w_out, astream=idx)
-    dt.extract_wav(ref, w_ref)
+    dt.extract_wav(ref, w_ref, astream=ref_stream(ref, opts or {}))
     rows = dt.offset_curve(dt.onset_envelope(w_out), dt.onset_envelope(w_ref),
                            step_s=30.0)
     conf = rows[(rows[:, 3] > dt.MARGIN_MIN) & (rows[:, 2] > dt.PEAK_MIN)]
@@ -184,7 +217,8 @@ def main():
             print(f"  no reference yet for: {os.path.basename(d)}")
         return
 
-    pairs, un_refs, un_dubs = pair_files(refs, dubs, proj.get("pairing", "probe"))
+    pairs, un_refs, un_dubs = pair_files(refs, dubs, proj.get("pairing", "probe"),
+                                         lang, opts)
     for r in un_refs:
         print(f"  no dub for: {os.path.basename(r)}")
     for d in un_dubs:
@@ -203,7 +237,8 @@ def main():
         flag = {"match": "--match", "dub_lang": "--dub-lang",
                 "dub_title": "--dub-title", "ref_lang": "--ref-lang",
                 "ref_title": "--ref-title", "speed": "--speed",
-                "dub_track": "--dub-track", "bitrate": "-b"}
+                "dub_track": "--dub-track", "ref_track": "--ref-track",
+                "bitrate": "-b"}
         # per-dub overrides, e.g. different commentators per race
         pair_opts = {**opts,
                      **proj.get("overrides", {}).get(os.path.basename(dub), {})}
@@ -227,7 +262,7 @@ def main():
             tmp_out = out + ".tmp.mkv"
             smart_cut(out, cut, tmp_out)
             os.replace(tmp_out, out)
-            dev = verify_offset(out, ref, lang, cut)
+            dev = verify_offset(out, ref, lang, cut, pair_opts)
             if dev is None or dev > 0.05:
                 sys.exit(f"    trim verification FAILED (max deviation "
                          f"{dev and f'{1000 * dev:.0f}ms'}) — output kept "
