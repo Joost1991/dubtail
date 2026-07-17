@@ -134,12 +134,23 @@ python3 dubtail.py -o synced.ac3 "episode.dub.mkv" "episode.reference.mkv"
 | `--ref-title` | Track name for the reference audio, e.g. `"FX"` |
 | `--ref-lang` | Language code for the reference audio, e.g. `zxx` (no linguistic content) |
 | `--dub-track` | Audio stream index in the dub file. Default: the stream matching `--dub-lang`, otherwise the first |
+| `--ref-track` | Audio stream index in the reference file. Default: the stream matching `--ref-lang`, otherwise a clean effects feed (`zxx`/`cfx`) if there is one, otherwise the first |
 | `--speed` | Force the speed factor, e.g. `1.042709`. Default: detect automatically |
 | `-b, --bitrate` | AC3 bitrate, default `384k` |
 | `--report` | Path for the JSON report |
 
 The `--dub-*` and `--ref-*` flags accept any language — the names are about
 role, not nationality. The older `--nl-*` / `--en-*` spellings still work.
+
+`--ref-lang` mirrors `--dub-lang` on the reference side: it picks the stream,
+names the track, and tags it. A sports reference often carries the
+broadcaster's English commentary next to the clean world feed, and it is the
+FX feed dubtail wants — both to match on and to `--fill` the ad breaks with,
+since commentary there would put a second voice under the dub. So a stream
+tagged `zxx` (no linguistic content) or `cfx` (clean effects, the spelling
+sports rips use) is picked automatically when present; the two codes are
+treated as the same thing. `--ref-lang eng` overrides that, `--ref-track 1`
+overrides everything.
 
 `--dub-lang` drives three things at once:
 
@@ -246,6 +257,13 @@ covers that: it runs on the final plan (after per-segment AV-sync shifts) and
 enforces that consecutive dub ranges never overlap, so the same words cannot
 render twice. The run prints one of `dub audio rendered once`, `boundary
 overlap(s) corrected`, or a loud `WARNING`.
+
+- `interleave_lag_mb` — how far each audio track sits from the picture *in the
+  file*, not on the timeline. Normal is a fraction of a megabyte. A player
+  reads forward and keeps a small window in memory, so audio written far from
+  its picture stutters or falls silent — while ffmpeg, which seeks at will,
+  measures it as perfect. Both tests above pass on such a file, which is why
+  this one exists: it reads the finished mux back. Above 50MB the run warns.
 
 ## Reading the console output
 

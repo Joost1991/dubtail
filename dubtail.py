@@ -54,6 +54,16 @@ SPEED_TOL = 3e-4          # relative speed deviation above which we correct
 EDGE_NCC_MIN = 0.20       # local correlation needed to extend a plateau edge
 FADE_S = 0.02             # in/out fade per segment to avoid clicks
 OUT_SR = 48000
+# Ceiling on the level correction for gap fills. A clean FX feed is mixed well
+# below the broadcaster's commentary — 8-12dB is normal for the 2000 F1 world
+# feed — so a tighter ceiling leaves every ad break audibly quieter than the
+# dub around it. Still bounded, so a near-silent reference cannot make the
+# fill explode into amplified noise.
+FILL_GAIN_MAX = 4.0       # +12dB
+# How far the audio may sit from the picture in the finished file before a
+# player, which reads forward rather than seeking, starts starving. Normal is
+# well under a megabyte; the bug this catches put it a gigabyte away.
+INTERLEAVE_MAX_MB = 50
 
 
 def run(cmd, **kw):
@@ -101,10 +111,19 @@ LANGUAGES = [
 ]
 
 
+# A clean effects feed carries no speech, so zxx (no linguistic content) is
+# its proper tag; sports rips in the wild also spell it 'cfx' (clean effects).
+# Kept out of LANGUAGES on purpose: these codes name a role, not a language,
+# so lang_title() must keep returning None for them.
+FX_VARIANTS = {"zxx", "cfx"}
+
+
 def lang_variants(code):
     """All spellings of a language code, so a stream tagged 'dut' is found
     when the user asked for 'nld' (and vice versa)."""
     code = (code or "").lower()
+    if code in FX_VARIANTS:
+        return FX_VARIANTS
     for _, group in LANGUAGES:
         if code in group:
             return group
@@ -134,6 +153,20 @@ def pick_audio_stream(path, langs):
         if s.get("tags", {}).get("language", "").lower() in langs:
             return i, s["tags"]["language"], len(streams)
     return 0, None, len(streams)
+
+
+def pick_ref_stream(path, code):
+    """Pick the reference audio stream: the one --ref-lang asks for, else the
+    clean effects feed if the file carries one, else the first stream.
+
+    Sports rips ship the world feed alongside the broadcaster's commentary,
+    and it is the FX feed we want on both counts: matching, and the audio
+    --fill copies into the ad breaks. Commentary there would put a second
+    voice under the dub.
+    """
+    if code:
+        return pick_audio_stream(path, lang_variants(code))
+    return pick_audio_stream(path, FX_VARIANTS)
 
 
 def media_duration(src):
@@ -208,13 +241,19 @@ def motion_envelope_full(path, mfps=12.5):
 
 def chain_filter(segs):
     """Enforce chronology: keep the segment chain with maximum covered time
-    in which reference time keeps moving forward and the offset does not fall
-    back substantially.
+    in which reference time keeps moving forward and the offset only ever
+    moves one way.
 
     Replays (recaps after an ad break, post-race analysis) match genuinely
-    existing material but at an "impossible" offset — in a source where only
-    material was cut out, the offset can only grow. A small step back (~5s)
-    is allowed: broadcasters sometimes rewind a little when resuming.
+    existing material but at an "impossible" offset. Which way is impossible
+    depends on which side was cut. Against a dub with its ad breaks taken out
+    the offset can only grow — but when the reference is the shorter edit, as
+    when a broadcast rip is matched against the complete world feed, it can
+    only fall. Both chains are built and the one explaining the most material
+    wins, so neither case has to be declared up front; a pair that is simply
+    the same cut satisfies both and ties to rising. A small step against the
+    grain (~5s) stays allowed: broadcasters sometimes rewind a little when
+    resuming.
     """
     if len(segs) <= 1:
         return segs
@@ -235,20 +274,31 @@ def chain_filter(segs):
         return float(np.median(s["track"][:, 0])) + s["offset"]
 
     w = [s["track"][-1][0] - s["track"][0][0] + 8.0 for s in segs]
-    best, prev = list(w), [-1] * len(segs)
-    for i in range(len(segs)):
-        for j in range(i):
-            # segs are in dub-time order, so reference time must move forward
-            # too, and the offset must not fall back
-            ok = (ref_mid(segs[i]) > ref_mid(segs[j])
-                  and segs[i]["offset"] >= segs[j]["offset"] - 5.0)
-            if ok and best[j] + w[i] > best[i]:
-                best[i], prev[i] = best[j] + w[i], j
-    i = int(np.argmax(best))
-    keep = set()
-    while i >= 0:
-        keep.add(i)
-        i = prev[i]
+
+    def chain(rising):
+        best, prev = list(w), [-1] * len(segs)
+        for i in range(len(segs)):
+            for j in range(i):
+                # segs are in dub-time order, so reference time must move
+                # forward too, and the offset must not double back on itself
+                d = segs[i]["offset"] - segs[j]["offset"]
+                ok = (ref_mid(segs[i]) > ref_mid(segs[j])
+                      and (d >= -5.0 if rising else d <= 5.0))
+                if ok and best[j] + w[i] > best[i]:
+                    best[i], prev[i] = best[j] + w[i], j
+        end = int(np.argmax(best))
+        keep, i = set(), end
+        while i >= 0:
+            keep.add(i)
+            i = prev[i]
+        return keep, best[end]
+
+    keep_rise, cov_rise = chain(True)
+    keep_fall, cov_fall = chain(False)
+    keep = keep_rise if cov_rise >= cov_fall else keep_fall
+    if cov_fall > cov_rise:
+        print(f"      chronology: offsets fall — the reference is the shorter "
+              f"cut ({cov_fall:.0f}s covered vs {cov_rise:.0f}s rising)")
     for i, s in enumerate(segs):
         if i not in keep:
             a, b = en_range(s)
@@ -1058,8 +1108,52 @@ def video_arbitrate(en_path, nl_path, segs, min_step=0.08, nl_a=1.0):
     return segs
 
 
+def empty_streams(path, kind):
+    """Indices of streams of this kind that carry no packets at all.
+
+    A rip's subtitle track is sometimes an empty stub: declared in the header,
+    never a single cue. Copying one along poisons the mux — see mux_output.
+    """
+    r = run(["ffprobe", "-v", "error", "-select_streams", kind,
+             "-count_packets", "-show_entries", "stream=nb_read_packets",
+             "-of", "csv=p=0", path])
+    counts = [c for c in r.stdout.decode().split() if c.strip()]
+    return [i for i, c in enumerate(counts) if c.strip(",") in ("0", "N/A")]
+
+
+def interleave_check(path, at=None):
+    """How far the audio sits from the video in the file, in bytes.
+
+    A player reads forward and keeps a small window in memory, so audio must
+    be written next to the picture it belongs to. Nothing in the sync maths
+    can tell whether that happened; this reads the finished file back.
+    """
+    dur = media_duration(path)
+    at = at if at is not None else dur / 2
+
+    def pos(stream):
+        r = run(["ffprobe", "-v", "error", "-select_streams", stream,
+                 "-show_entries", "packet=pos", "-of", "csv=p=0",
+                 "-read_intervals", f"{at:.0f}%+0.5", path])
+        vals = [int(v) for v in r.stdout.decode().split()
+                if v.strip().strip(",").isdigit()]
+        return vals[0] if vals else None
+
+    v = pos("v:0")
+    if v is None:
+        return []
+    n = len(json.loads(run(["ffprobe", "-v", "error", "-select_streams", "a",
+                            "-show_entries", "stream=index", "-of", "json",
+                            path]).stdout).get("streams", []))
+    out = []
+    for i in range(n):
+        p = pos(f"a:{i}")
+        out.append(abs(p - v) if p is not None else None)
+    return out
+
+
 def mux_output(en_path, ac3_path, out_path, nl_lang, nl_title=None,
-               en_title=None, en_lang=None, dub_first=False):
+               en_title=None, en_lang=None, dub_first=False, en_astream=0):
     """Mux the reference source + synced dub audio into a single MKV.
 
     All original streams (video, audio, subtitles, attachments) are copied;
@@ -1069,6 +1163,24 @@ def mux_output(en_path, ac3_path, out_path, nl_lang, nl_title=None,
 
     Without a title only the language tag is written; the player then decides
     what to show.
+
+    Two guards around ffmpeg's interleaving. It writes a packet once every
+    stream has one queued, or once the queue spans max_interleave_delta (10s
+    by default) — and that second escape hatch is the problem: a stream that
+    delivers nothing keeps tripping it, and the dub ends up written in one
+    lump at the end of the file, far from the picture. It measures and plays
+    fine under ffmpeg, which seeks at will, and stutters or falls silent in a
+    real player, which does not. Rips carry such streams: a 2010 F1 source had
+    a subtitle track holding one cue, at 6855s of 6878s.
+
+    So the hatch is closed, which is what makes the interleaving correct, and
+    streams with no packets at all are dropped instead of copied. Note what
+    that does and does not buy: closing the hatch makes ffmpeg buffer until
+    every stream has delivered, so peak memory follows the largest gap in the
+    sparsest stream — for that 2010 source, near enough the whole file (3.4GB
+    for a 2.5GB mux). Dropping empty streams removes the worst of it, but a
+    stream that is merely sparse still costs. interleave_check() reads the
+    result back either way, since neither guard proves the file is right.
     """
     r = run(["ffprobe", "-v", "error", "-show_entries",
              "stream=index,codec_type:stream_tags=language,title",
@@ -1080,13 +1192,28 @@ def mux_output(en_path, ac3_path, out_path, nl_lang, nl_title=None,
     # collections watched primarily in the dub language
     a_maps = (["-map", "1:a", "-map", "0:a"] if dub_first
               else ["-map", "0:a", "-map", "1:a"])
-    dub_i, ref_i = (0, 1) if dub_first else (n_audio, 0)
+    # --ref-title/--ref-lang describe the stream dubtail actually used, which
+    # is not always the first one: a sports reference carries commentary next
+    # to the FX feed. All reference streams are copied in order, so the dub
+    # sits after them (or first, with dub_first shifting the rest up by one).
+    dub_i = 0 if dub_first else n_audio
+    ref_i = en_astream + 1 if dub_first else en_astream
+    n_subs = len([s for s in streams if s.get("codec_type") == "subtitle"])
+    drop = set(empty_streams(en_path, "s")) if n_subs else set()
+    if drop:
+        print(f"      dropping {len(drop)} empty subtitle stream(s) — a stream "
+              f"without packets breaks the mux's interleaving")
+    s_maps = []
+    for i in range(n_subs):
+        if i not in drop:
+            s_maps += ["-map", f"0:s:{i}"]
     cmd = ["ffmpeg", "-v", "error", "-y", "-i", en_path, "-i", ac3_path,
-           "-map", "0:v", *a_maps, "-map", "0:s?", "-map", "0:t?",
-           "-c", "copy"]
+           "-map", "0:v", *a_maps, *s_maps, "-map", "0:t?",
+           "-c", "copy", "-max_interleave_delta", "0"]
     if en_lang:
         cmd += [f"-metadata:s:a:{ref_i}", f"language={en_lang}"]
-    elif audio and audio[0].get("tags", {}).get("language", "und") in ("", "und"):
+    elif (en_astream < len(audio) and audio[en_astream].get("tags", {})
+          .get("language", "und") in ("", "und")):
         cmd += [f"-metadata:s:a:{ref_i}", "language=eng"]  # assume EN reference
     if en_title:
         cmd += [f"-metadata:s:a:{ref_i}", f"title={en_title}"]
@@ -1130,7 +1257,7 @@ def fill_gaps(out_audio, en_audio, en_silent):
     if covered.sum() > OUT_SR // 97:
         rms_nl = np.sqrt((o[covered] ** 2).mean())
         rms_en = np.sqrt((e[covered] ** 2).mean()) + 1e-9
-        gain = float(np.clip(rms_nl / rms_en, 0.5, 2.0))
+        gain = float(np.clip(rms_nl / rms_en, 0.5, FILL_GAIN_MAX))
     fade = int(FADE_S * OUT_SR)
     for a, b in en_silent:
         i0, i1 = int(a * OUT_SR), min(int(b * OUT_SR), n)
@@ -1257,6 +1384,11 @@ def main():
                     help="audio stream index (0-based) of the dub inside the "
                          "dub file; default: the stream tagged nld/dut, "
                          "otherwise the first one")
+    ap.add_argument("--ref-track", "--en-track", type=int, default=None,
+                    help="audio stream index (0-based) of the reference audio "
+                         "inside the reference file; default: the stream "
+                         "tagged --ref-lang, else a clean effects feed "
+                         "(zxx/cfx), else the first one")
     ap.add_argument("--speed", type=float, default=None,
                     help="force the speed factor (t_ref = offset + speed * "
                          "t_dub), e.g. 1.042709 for PAL speedup; "
@@ -1284,7 +1416,16 @@ def main():
                   + (f" (language={lang})" if lang else
                      f" (no {dub_lang} tag found)"))
     extract_wav(args.dub, nl_wav, astream=nl_astream)
-    extract_wav(args.ref, en_wav)
+    if args.ref_track is not None:
+        en_astream = args.ref_track
+    else:
+        en_astream, rlang, rn_streams = pick_ref_stream(args.ref, args.ref_lang)
+        if rn_streams > 1:
+            print(f"      reference file has {rn_streams} audio streams -> "
+                  f"stream {en_astream}"
+                  + (f" (language={rlang})" if rlang else
+                     " (no FX feed tagged, using the first)"))
+    extract_wav(args.ref, en_wav, astream=en_astream)
     en_dur = media_duration(args.ref)
 
     print("[2/6] computing offset curve...")
@@ -1450,7 +1591,7 @@ def main():
     del nl_audio  # 2h+ races: ~3GB per track, make room for the reference decode
     fill_gain = None
     if args.fill and en_silent:
-        en_audio, _ = decode_full(args.ref, channels=ch)
+        en_audio, _ = decode_full(args.ref, astream=en_astream, channels=ch)
         fill_gain = fill_gaps(out_audio, en_audio, en_silent)
         total = sum(b - a for a, b in en_silent)
         print(f"      filled {len(en_silent)} gap(s) ({total:.1f}s) with "
@@ -1464,7 +1605,8 @@ def main():
         label = f"'{dub_title}', {dub_lang}" if dub_title else dub_lang
         print(f"      muxing: reference + dub track ({label}) -> MKV...")
         mux_output(args.ref, ac3_out, out, dub_lang, dub_title,
-                   args.ref_title, args.ref_lang, args.dub_default)
+                   args.ref_title, args.ref_lang, args.dub_default,
+                   en_astream=en_astream)
 
     print("[6/6] verifying..." + (" (filled stretches excluded)"
                                   if fill_gain else ""))
@@ -1499,6 +1641,20 @@ def main():
     else:
         print("      continuity: dub audio rendered once, no overlaps")
 
+    # The residual test above asks whether the audio sits at the right place on
+    # the timeline; it cannot tell whether it sits at the right place in the
+    # file. Badly interleaved audio measures perfectly and still plays silent,
+    # so read the finished file back and look.
+    lag = interleave_check(out) if do_mux else []
+    lag_mb = [round(x / 1e6, 1) for x in lag if x is not None]
+    if lag_mb and max(lag_mb) > INTERLEAVE_MAX_MB:
+        print(f"      WARNING: audio sits up to {max(lag_mb):.0f}MB from the "
+              f"picture in the file — players read forward and will stutter or "
+              f"fall silent; this is a bug, please report the source pair")
+    elif lag_mb:
+        print(f"      interleaving: audio within {max(lag_mb):.1f}MB of the "
+              f"picture")
+
     report = {"dub": args.dub, "ref": args.ref, "output": out,
               "dub_lang": dub_lang, "dub_title": dub_title,
               "speed_factor": speed, "atempo_applied": atempo,
@@ -1512,7 +1668,8 @@ def main():
               "verify_anomalies": [[float(r[0]), float(r[1] - r[0])]
                                    for r in vconf[~plaus]] if len(res) else [],
               "overlaps_corrected": overlaps_fixed,
-              "dub_overlaps_remaining": dup}
+              "dub_overlaps_remaining": dup,
+              "interleave_lag_mb": lag_mb}
     rp = args.report or os.path.splitext(out)[0] + ".report.json"
     with open(rp, "w") as f:
         json.dump(report, f, indent=2)
