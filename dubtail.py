@@ -77,6 +77,9 @@ AD_CELL_S = 15.0
 AD_CORR_FIND = 0.10
 AD_MIN_S = 40.0
 AD_IMG_MAX = 0.20
+AD_PAD_S = 3.0            # widen each break a little, for window blur at edges
+AD_GROW_S = 45.0          # cap on how far edge refinement may walk from a cell
+AD_REFINE_STEP = 5.0      # step size for walking a break edge to its true bound
 
 
 def run(cmd, **kw):
@@ -1251,6 +1254,37 @@ def detect_ads(segments, en_wav, nl_wav, en_path, nl_path, nl_a):
             if not flags[k] and cells[k - 1][1] and cells[k + 1][1]:
                 flags[k] = True
 
+        # confirm the breaks from the two-signal cells FIRST, at full length,
+        # before touching the edges. A break is only a run that already clears
+        # AD_MIN_S on image-backed evidence — refinement adjusts edges, it never
+        # conjures a break out of a stray low cell.
+        def refine(edge, step_dir):
+            """Walk a break edge out (or in) to where the ad really ends.
+
+            The 15s cells find the body but round its edges: a cell straddling
+            the ad and the race scores mixed and falls the wrong side. Step in
+            AD_REFINE_STEP increments while both signals still read ad — the
+            bass fails to match the race AND the picture does not either — and
+            stop the moment the race comes back on either. That lands the cut on
+            the real boundary: it will not eat the racing beside a break (the
+            picture stops it, as at a replay before the ad), nor leave the tail
+            standing (it follows the ad's own frames back to the race).
+            """
+            t = edge
+            while abs(t - edge) < AD_GROW_S:
+                nt = t + step_dir * AD_REFINE_STEP
+                w0 = min(t, nt)
+                if w0 < r0 or w0 + AD_REFINE_STEP > r1:
+                    break
+                bass = float(np.interp(w0 + AD_REFINE_STEP / 2, ts, rs))
+                img = image_ncc_window(en_path, nl_path, w0, w0 - off,
+                                       AD_REFINE_STEP, nl_a, n=3)
+                if bass < AD_CORR_FIND and img is not None and img < AD_IMG_MAX:
+                    t = nt
+                else:
+                    break
+            return t
+
         i = 0
         while i < len(cells):
             if not flags[i]:
@@ -1259,11 +1293,12 @@ def detect_ads(segments, en_wav, nl_wav, en_path, nl_path, nl_a):
             j = i
             while j < len(cells) and flags[j]:
                 j += 1
-            a_t, b_t = cells[i][0], cells[j - 1][0] + AD_CELL_S
-            if b_t - a_t >= AD_MIN_S:
+            if cells[j - 1][0] + AD_CELL_S - cells[i][0] >= AD_MIN_S:
                 bm = np.median([c[2] for c in cells[i:j]])
                 iv = [c[3] for c in cells[i:j] if c[3] is not None]
                 im = np.median(iv) if iv else float("nan")
+                a_t = refine(cells[i][0], -1) - AD_PAD_S
+                b_t = refine(cells[j - 1][0] + AD_CELL_S, +1) + AD_PAD_S
                 ads.append((a_t, b_t))
                 print(f"      ad break: REF {a_t:8.2f}s - {b_t:8.2f}s "
                       f"({b_t - a_t:5.1f}s, bass {bm:+.2f}, image {im:+.2f}) "
