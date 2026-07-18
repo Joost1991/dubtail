@@ -129,6 +129,7 @@ python3 dubtail.py -o synced.ac3 "episode.dub.mkv" "episode.reference.mkv"
 | `-o, --output` | `.mkv` (reference + dub muxed, default) or `.ac3` (dub track only) |
 | `--match {audio,video}` | Matching signal. `audio` (default) for anything with a soundtrack; `video` for sports, where both sources share a world feed |
 | `--fill` | Fill stretches without dub audio (bumpers, eyecatchers, outro, ad breaks) with the reference audio, level-matched |
+| `--drop-ads` | Detect picture-in-picture ad breaks — where the broadcast shrinks the race into a corner and plays a commercial over the rest — and fill them from the reference instead of placing the dub's ad audio. Needs `--fill` |
 | `--dub-title` | Track name for the dub, e.g. `"ITV (Murray Walker - Martin Brundle)"`. Default: the language's own name (`nld` → `Nederlands`) |
 | `--dub-lang` | Language code for the dub (ISO 639-2), default `nld`. Does three jobs — see below |
 | `--ref-title` | Track name for the reference audio, e.g. `"FX"` |
@@ -210,6 +211,18 @@ python3 dubtail.py --dub-lang deu "folge.dub.mkv" "episode.1080p.mkv"
    reference holds material the dub lacks, and closing that gap would make the
    next segment rewind into audio the previous one already played — the same
    words twice.
+   - **Ad breaks** (`--drop-ads`). Some broadcasts do not cut to a full-screen
+     commercial — they shrink the race into a corner and play the ad over the
+     rest. The video keeps tracking that corner, so segmentation sees no jump
+     and places the dub's audio straight through; but that audio is the
+     commercial, and nothing above can tell, because nothing is *misplaced* —
+     the wrong thing is in the right spot. Two signals catch it. The dub's bass
+     onsets (engine rumble) stop matching the FX feed's, since an ad shares no
+     sound with the race — but a genuinely quiet moment, a safety car with the
+     pack gone, looks the same, so bass alone would flag real race. The frames
+     decide: over an ad the dub picture is the commercial and does not match
+     the reference; over a quiet moment it is still the race and does. Only
+     where both agree is the stretch carved out and filled from the FX feed.
 9. **Render and mux.** The dub is decoded at full quality, placed segment by
    segment with short fades, optionally gap-filled, encoded to AC3 and muxed
    alongside the untouched original streams.
@@ -264,6 +277,9 @@ overlap(s) corrected`, or a loud `WARNING`.
   its picture stutters or falls silent — while ffmpeg, which seeks at will,
   measures it as perfect. Both tests above pass on such a file, which is why
   this one exists: it reads the finished mux back. Above 50MB the run warns.
+- `ad_breaks` — picture-in-picture ad windows found with `--drop-ads` and
+  filled from the reference. Empty unless the flag is set and the broadcast
+  overlays commercials on a shrunken race.
 
 ## Reading the console output
 

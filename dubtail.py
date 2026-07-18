@@ -38,7 +38,7 @@ import tempfile
 
 import numpy as np
 from scipy.io import wavfile
-from scipy.signal import stft, fftconvolve, resample_poly
+from scipy.signal import stft, fftconvolve, resample_poly, medfilt
 
 SR = 16000
 NFFT = 1024
@@ -64,6 +64,17 @@ FILL_GAIN_MAX = 4.0       # +12dB
 # player, which reads forward rather than seeking, starts starving. Normal is
 # well under a megabyte; the bug this catches put it a gigabyte away.
 INTERLEAVE_MAX_MB = 50
+# Ad detection (--drop-ads). A window is a candidate when the dub/FX bass
+# correlation stays under _FIND for at least _MIN_S; it is confirmed an ad
+# only if the run's median falls under _CONFIRM (deep, not a shallow race
+# dip) AND the dub/reference frames disagree under _IMG_MAX (the picture is
+# the commercial, not a quiet stretch of race). Numbers from 2010 F1: real
+# breaks sat at bass ~0.0 / image ~0.0, quiet racing at bass ~0.0 / image
+# ~0.45, ordinary racing at bass ~0.17.
+AD_CORR_FIND = 0.10
+AD_CORR_CONFIRM = 0.06
+AD_MIN_S = 40.0
+AD_IMG_MAX = 0.20
 
 
 def run(cmd, **kw):
@@ -198,6 +209,35 @@ def onset_envelope(path):
     sr, x = wavfile.read(path)
     assert sr == SR
     return onset_envelope_from_signal(x.astype(np.float32) / 32768.0)
+
+
+def bass_onset_from_signal(x):
+    """Onset envelope of the bass band alone (0-250Hz): engine rumble.
+
+    For ad detection, not offset finding. A broadcaster mixes its commentary
+    over the world feed's own sound, so the engine bass under a Dutch voice is
+    the same rumble the clean FX feed carries — the two correlate here. A
+    commercial break has none of it. The bass is what makes this clean: speech
+    barely touches it, and it is the loudest thing a racing car does, so the
+    match is strong while the race runs and collapses the moment it cuts away.
+    """
+    f, _, Z = stft(x, fs=SR, nperseg=NFFT, noverlap=NFFT - HOP, padded=False)
+    mag = np.log1p(100 * np.abs(Z[f <= 250]))
+    flux = np.diff(mag, axis=1)
+    flux[flux < 0] = 0
+    return flux.sum(axis=0).astype(np.float32)
+
+
+def bass_onset(path):
+    sr, x = wavfile.read(path)
+    assert sr == SR
+    return bass_onset_from_signal(x.astype(np.float32) / 32768.0)
+
+
+def _wavsig(path):
+    sr, x = wavfile.read(path)
+    assert sr == SR
+    return x.astype(np.float32) / 32768.0
 
 
 def motion_envelope_full(path, mfps=12.5):
@@ -1108,6 +1148,127 @@ def video_arbitrate(en_path, nl_path, segs, min_step=0.08, nl_a=1.0):
     return segs
 
 
+def image_ncc_mean(en_path, nl_path, ref_t, dub_t, dur, nl_a, n=6):
+    """Mean frame correlation between dub and reference over a stretch.
+
+    Both come off the same world feed, so during the race they show the same
+    shots and correlate well even under a station's graphics; over a Dutch
+    ad-break window they do not, because the dub frame is the ad. Averaged
+    over the stretch, not judged frame by frame: single frames are noisy where
+    the two feeds cut cameras a beat apart, but the mean separates cleanly.
+    """
+    vals = []
+    for k in range(n):
+        t = (k + 0.5) * dur / n
+        ef, _ = grab_frames(en_path, ref_t + t, 0.04, VFPS)
+        nf, _ = grab_frames(nl_path, (dub_t + t) * nl_a, 0.04 * nl_a, VFPS * nl_a)
+        if not len(ef) or not len(nf) or frame_flat(ef[0]) or frame_flat(nf[0]):
+            continue
+        a, b = ef[0].ravel() - ef[0].mean(), nf[0].ravel() - nf[0].mean()
+        d = np.sqrt((a * a).sum() * (b * b).sum())
+        if d:
+            vals.append(float((a * b).sum() / d))
+    return float(np.median(vals)) if vals else None
+
+
+def detect_ads(segments, en_wav, nl_wav, en_path, nl_path, nl_a):
+    """Find ad-break windows sitting inside placed dub segments.
+
+    A broadcaster with a picture-in-picture ad break does not cut the race —
+    it shrinks it into a corner and plays a commercial over the rest. The
+    video still tracks (that corner is the world feed), so segmentation sees
+    no jump and places the dub audio continuously; but that audio is the
+    commercial. Neither the sync residual nor the continuity guard can see it,
+    because nothing is misplaced — the wrong thing is in the right spot.
+
+    Two signals, because one is not enough. The bass onset of the dub stops
+    matching the FX feed's (no shared engine rumble) — but so does a genuinely
+    quiet moment, a safety car with the pack gone, so bass alone flags real
+    race too. The frames settle it: over an ad the dub picture is the
+    commercial and does not match the reference, over a quiet moment it is
+    still the race and does. A window is an ad only when both agree.
+
+    -> list of (ref_start, ref_end) to carve out (and fill from FX).
+    """
+    e_ref, e_dub = bass_onset_from_signal(_wavsig(en_wav)), \
+        bass_onset_from_signal(_wavsig(nl_wav))
+    win, step = int(10 * FRATE), int(5 * FRATE)
+    smooth = int(9)  # ~45s median, to judge a stretch not a blip
+    ads = []
+    for s in segments:
+        off = s["offset"]
+        r0, r1 = s["ref_start"], s["ref_end"]
+        # correlate the two bass envelopes at the segment's own alignment
+        ts, rs = [], []
+        t = r0
+        while t + 10 <= r1:
+            i_ref, i_dub = int(t * FRATE), int((t - off) * FRATE)
+            a = e_ref[i_ref:i_ref + win]
+            b = e_dub[i_dub:i_dub + win]
+            if len(a) == win and len(b) == win:
+                a = a - a.mean()
+                b = b - b.mean()
+                d = np.sqrt((a * a).sum() * (b * b).sum())
+                ts.append(t)
+                rs.append(float((a * b).sum() / d) if d else 0.0)
+            t += 5
+        if len(rs) < smooth:
+            continue
+        rs = medfilt(np.array(rs), smooth)
+        ts = np.array(ts)
+        low = rs < AD_CORR_FIND
+        i = 0
+        while i < len(low):
+            if not low[i]:
+                i += 1
+                continue
+            j = i
+            while j < len(low) and low[j]:
+                j += 1
+            a_t, b_t = ts[i], ts[j - 1]
+            if b_t - a_t >= AD_MIN_S and np.median(rs[i:j]) < AD_CORR_CONFIRM:
+                img = image_ncc_mean(en_path, nl_path, a_t, a_t - off,
+                                     b_t - a_t, nl_a)
+                if img is not None and img < AD_IMG_MAX:
+                    ads.append((a_t, b_t))
+                    print(f"      ad break: REF {a_t:8.2f}s - {b_t:8.2f}s "
+                          f"({b_t - a_t:5.1f}s, bass {np.median(rs[i:j]):+.2f}, "
+                          f"image {img:+.2f}) -> filling from reference")
+                elif img is not None:
+                    print(f"      quiet race REF {a_t:.0f}-{b_t:.0f}s kept "
+                          f"(bass {np.median(rs[i:j]):+.2f} but image "
+                          f"{img:+.2f}) -> dub audio real")
+            i = j
+    return ads
+
+
+def carve_ads(segments, ads):
+    """Cut ad ranges out of the placed segments (on the reference timeline).
+
+    What is removed becomes a reference stretch with no dub audio, so the
+    normal gap machinery fills it from the FX feed. Offsets are unchanged: an
+    ad window does not move the race, it overlays it.
+    """
+    out = []
+    for s in segments:
+        pieces = [(s["ref_start"], s["ref_end"])]
+        for a, b in ads:
+            nxt = []
+            for lo, hi in pieces:
+                if b <= lo or a >= hi:      # no overlap
+                    nxt.append((lo, hi))
+                    continue
+                if a > lo:
+                    nxt.append((lo, a))
+                if b < hi:
+                    nxt.append((b, hi))
+            pieces = nxt
+        for lo, hi in pieces:
+            if hi - lo >= 0.5:
+                out.append({**s, "ref_start": lo, "ref_end": hi})
+    return out
+
+
 def empty_streams(path, kind):
     """Indices of streams of this kind that carry no packets at all.
 
@@ -1393,6 +1554,11 @@ def main():
                     help="force the speed factor (t_ref = offset + speed * "
                          "t_dub), e.g. 1.042709 for PAL speedup; "
                          "default: detect automatically")
+    ap.add_argument("--drop-ads", action="store_true",
+                    help="detect picture-in-picture ad breaks (the race shrinks "
+                         "into a corner while a commercial plays) and fill them "
+                         "from the reference instead of placing the dub's ad "
+                         "audio; needs --fill and a reference with real audio")
     args = ap.parse_args()
 
     dub_lang = args.dub_lang.lower()
@@ -1559,6 +1725,18 @@ def main():
     segments = [{"ref_start": s["nl_lo"] + s["offset"],
                  "ref_end": s["nl_hi"] + s["offset"],
                  "offset": s.get("audio_offset", s["offset"])} for s in segs]
+
+    ad_breaks = []
+    if args.drop_ads:
+        if not args.fill:
+            print("      --drop-ads needs --fill to cover the breaks — skipping")
+        else:
+            print("      scanning for picture-in-picture ad breaks...")
+            ad_breaks = detect_ads(segments, en_wav, nl_wav, args.ref, args.dub,
+                                   nl_a)
+            if ad_breaks:
+                segments = carve_ads(segments, ad_breaks)
+
     overlaps_fixed = enforce_dub_continuity(segments)
 
     print("      segment overview (reference timeline):")
@@ -1669,7 +1847,8 @@ def main():
                                    for r in vconf[~plaus]] if len(res) else [],
               "overlaps_corrected": overlaps_fixed,
               "dub_overlaps_remaining": dup,
-              "interleave_lag_mb": lag_mb}
+              "interleave_lag_mb": lag_mb,
+              "ad_breaks": [[round(a, 2), round(b, 2)] for a, b in ad_breaks]}
     rp = args.report or os.path.splitext(out)[0] + ".report.json"
     with open(rp, "w") as f:
         json.dump(report, f, indent=2)
