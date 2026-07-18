@@ -64,15 +64,17 @@ FILL_GAIN_MAX = 4.0       # +12dB
 # player, which reads forward rather than seeking, starts starving. Normal is
 # well under a megabyte; the bug this catches put it a gigabyte away.
 INTERLEAVE_MAX_MB = 50
-# Ad detection (--drop-ads). A window is a candidate when the dub/FX bass
-# correlation stays under _FIND for at least _MIN_S; it is confirmed an ad
-# only if the run's median falls under _CONFIRM (deep, not a shallow race
-# dip) AND the dub/reference frames disagree under _IMG_MAX (the picture is
-# the commercial, not a quiet stretch of race). Numbers from 2010 F1: real
-# breaks sat at bass ~0.0 / image ~0.0, quiet racing at bass ~0.0 / image
-# ~0.45, ordinary racing at bass ~0.17.
+# Ad detection (--drop-ads). The race is scored in cells of _CELL_S seconds.
+# A cell is an ad when the dub/FX bass correlation is under _FIND (no shared
+# engine rumble) AND the dub/reference frames disagree under _IMG_MAX (the
+# picture is the commercial, not a quiet stretch of race). Adjacent ad cells
+# merge; a break must total at least _MIN_S. Numbers from 2010 F1: real breaks
+# sat at bass ~0.0 / image ~0.0, quiet racing at bass ~0.0 / image ~0.45,
+# ordinary racing at bass ~0.17. The image is scored per cell, not over the
+# whole low-bass stretch, so an ad embedded in a longer quiet span is not
+# averaged away by the race around it.
+AD_CELL_S = 15.0
 AD_CORR_FIND = 0.10
-AD_CORR_CONFIRM = 0.06
 AD_MIN_S = 40.0
 AD_IMG_MAX = 0.20
 
@@ -1148,18 +1150,20 @@ def video_arbitrate(en_path, nl_path, segs, min_step=0.08, nl_a=1.0):
     return segs
 
 
-def image_ncc_mean(en_path, nl_path, ref_t, dub_t, dur, nl_a, n=6):
-    """Mean frame correlation between dub and reference over a stretch.
+def image_ncc_window(en_path, nl_path, ref_t, dub_t, span, nl_a, n=4):
+    """Median dub/reference frame correlation over a short span (~span sec).
 
     Both come off the same world feed, so during the race they show the same
     shots and correlate well even under a station's graphics; over a Dutch
-    ad-break window they do not, because the dub frame is the ad. Averaged
-    over the stretch, not judged frame by frame: single frames are noisy where
-    the two feeds cut cameras a beat apart, but the mean separates cleanly.
+    ad-break window they do not, because the dub frame is the ad. A few frames
+    are taken across the span and the median kept: single frames are noisy
+    where the two feeds cut cameras a beat apart, so one is not enough, but a
+    short span is local enough that an ad edge does not blur into the race
+    beside it. -> median NCC, or None if the span held nothing to compare.
     """
     vals = []
     for k in range(n):
-        t = (k + 0.5) * dur / n
+        t = (k + 0.5) * span / n
         ef, _ = grab_frames(en_path, ref_t + t, 0.04, VFPS)
         nf, _ = grab_frames(nl_path, (dub_t + t) * nl_a, 0.04 * nl_a, VFPS * nl_a)
         if not len(ef) or not len(nf) or frame_flat(ef[0]) or frame_flat(nf[0]):
@@ -1181,24 +1185,31 @@ def detect_ads(segments, en_wav, nl_wav, en_path, nl_path, nl_a):
     commercial. Neither the sync residual nor the continuity guard can see it,
     because nothing is misplaced — the wrong thing is in the right spot.
 
-    Two signals, because one is not enough. The bass onset of the dub stops
-    matching the FX feed's (no shared engine rumble) — but so does a genuinely
-    quiet moment, a safety car with the pack gone, so bass alone flags real
-    race too. The frames settle it: over an ad the dub picture is the
-    commercial and does not match the reference, over a quiet moment it is
-    still the race and does. A window is an ad only when both agree.
+    Two signals, because one is not enough, and both judged at the same fine
+    grain. The bass onset of the dub stops matching the FX feed's (no shared
+    engine rumble) — but so does a genuinely quiet moment, a safety car with
+    the pack gone, so bass alone flags real race too. The frames settle it:
+    over an ad the dub picture is the commercial and does not match the
+    reference, over a quiet moment it is still the race and does. A cell of the
+    grid is an ad only where both agree; adjacent ad cells merge into a break.
+
+    The grain matters. An early version confirmed with the image averaged over
+    the whole bass-flagged stretch, and a real ad embedded in a longer quiet
+    span washed out — half race, half commercial, mean above threshold, missed.
+    Scoring the image per cell keeps the ad from hiding inside the race around
+    it.
 
     -> list of (ref_start, ref_end) to carve out (and fill from FX).
     """
     e_ref, e_dub = bass_onset_from_signal(_wavsig(en_wav)), \
         bass_onset_from_signal(_wavsig(nl_wav))
-    win, step = int(10 * FRATE), int(5 * FRATE)
+    win = int(10 * FRATE)
     smooth = int(9)  # ~45s median, to judge a stretch not a blip
     ads = []
     for s in segments:
         off = s["offset"]
         r0, r1 = s["ref_start"], s["ref_end"]
-        # correlate the two bass envelopes at the segment's own alignment
+        # bass correlation of the two envelopes at the segment's own alignment
         ts, rs = [], []
         t = r0
         while t + 10 <= r1:
@@ -1206,8 +1217,7 @@ def detect_ads(segments, en_wav, nl_wav, en_path, nl_path, nl_a):
             a = e_ref[i_ref:i_ref + win]
             b = e_dub[i_dub:i_dub + win]
             if len(a) == win and len(b) == win:
-                a = a - a.mean()
-                b = b - b.mean()
+                a, b = a - a.mean(), b - b.mean()
                 d = np.sqrt((a * a).sum() * (b * b).sum())
                 ts.append(t)
                 rs.append(float((a * b).sum() / d) if d else 0.0)
@@ -1216,28 +1226,48 @@ def detect_ads(segments, en_wav, nl_wav, en_path, nl_path, nl_a):
             continue
         rs = medfilt(np.array(rs), smooth)
         ts = np.array(ts)
-        low = rs < AD_CORR_FIND
+
+        # per-cell verdict across the segment: an ad cell has both bass and
+        # image low. The image is only sampled where the bass is already low,
+        # which is a small fraction of the race, so the frame grabs stay cheap.
+        cells = []
+        g = r0
+        while g + AD_CELL_S <= r1:
+            bass = float(rs[min(np.searchsorted(ts, g), len(rs) - 1)])
+            is_ad, img = False, None
+            if bass < AD_CORR_FIND:
+                img = image_ncc_window(en_path, nl_path, g, g - off,
+                                       AD_CELL_S, nl_a)
+                is_ad = img is not None and img < AD_IMG_MAX
+            cells.append((g, is_ad, bass, img))
+            g += AD_CELL_S
+
+        # bridge a lone non-ad cell between ad cells: a commercial break is one
+        # stretch, and a single frame-window that happens to correlate (a cut
+        # back to the race-corner, a shared logo) must not split it in two and
+        # leave a few seconds of ad audio standing in the seam.
+        flags = [c[1] for c in cells]
+        for k in range(1, len(flags) - 1):
+            if not flags[k] and cells[k - 1][1] and cells[k + 1][1]:
+                flags[k] = True
+
         i = 0
-        while i < len(low):
-            if not low[i]:
+        while i < len(cells):
+            if not flags[i]:
                 i += 1
                 continue
             j = i
-            while j < len(low) and low[j]:
+            while j < len(cells) and flags[j]:
                 j += 1
-            a_t, b_t = ts[i], ts[j - 1]
-            if b_t - a_t >= AD_MIN_S and np.median(rs[i:j]) < AD_CORR_CONFIRM:
-                img = image_ncc_mean(en_path, nl_path, a_t, a_t - off,
-                                     b_t - a_t, nl_a)
-                if img is not None and img < AD_IMG_MAX:
-                    ads.append((a_t, b_t))
-                    print(f"      ad break: REF {a_t:8.2f}s - {b_t:8.2f}s "
-                          f"({b_t - a_t:5.1f}s, bass {np.median(rs[i:j]):+.2f}, "
-                          f"image {img:+.2f}) -> filling from reference")
-                elif img is not None:
-                    print(f"      quiet race REF {a_t:.0f}-{b_t:.0f}s kept "
-                          f"(bass {np.median(rs[i:j]):+.2f} but image "
-                          f"{img:+.2f}) -> dub audio real")
+            a_t, b_t = cells[i][0], cells[j - 1][0] + AD_CELL_S
+            if b_t - a_t >= AD_MIN_S:
+                bm = np.median([c[2] for c in cells[i:j]])
+                iv = [c[3] for c in cells[i:j] if c[3] is not None]
+                im = np.median(iv) if iv else float("nan")
+                ads.append((a_t, b_t))
+                print(f"      ad break: REF {a_t:8.2f}s - {b_t:8.2f}s "
+                      f"({b_t - a_t:5.1f}s, bass {bm:+.2f}, image {im:+.2f}) "
+                      f"-> filling from reference")
             i = j
     return ads
 
