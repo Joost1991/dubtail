@@ -411,11 +411,14 @@ where its ad frame keeps that colour — adding another zender is a line of data
 plus one grid measurement, no new plumbing. The same `rtlgp` profile lifts the
 breaks cleanly out of every 2011 race tested, so it is not overfit to one file.
 
-The cut is near-lossless, on smartcut's terms: each kept race segment re-encodes
-only the sub-second head up to its next keyframe and stream-copies the rest,
-audio cut per segment with output seeking, everything joined with a pure stream
-copy. A two-hour race is carved in a couple of minutes. One caveat inherent to
-the format: during a break the race really is still running in the corner, so
+The cut is one filter pass: `trim`/`atrim` slice video and audio on the same
+ranges and `concat` joins them, which re-encodes the video. A stream copy is
+tempting but wrong here — open-GOP H.264 keyframes sit too far apart, so a copy
+overruns each cut to the next keyframe and audio and picture drift apart by more
+than a second over a race. One re-encode keeps every stream frame-locked; a fast
+preset (`--preset`, `--crf`) keeps it quick, and in the dub workflow the cut
+video only exists to be matched on and is then thrown away. One caveat inherent
+to the format: during a break the race really is still running in the corner, so
 removing the break removes that slice of race with it.
 
 ## Companion: f1dub.py

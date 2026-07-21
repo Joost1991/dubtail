@@ -11,10 +11,13 @@ almost never puts saturated yellow.
 Each broadcaster's layout is a `Profile` (see PROFILES): the accent colour and
 the grid zones where its ad frame keeps that colour. The tool scans once at
 1 fps measuring the colour fraction in those zones, marks the stretches where
-the frame is present, and removes them near-losslessly: the file is stream-
-copied, and only the sub-second stretch from each cut to the next keyframe is
-re-encoded (smartcut's trick, applied per kept segment). No full re-encode — a
-two-hour race is cut in a minute or two.
+the frame is present, and removes them by cutting every stream on the same
+ranges in one filter pass (`trim`/`atrim` + `concat`). That re-encodes the
+video, which sounds wasteful, but a frame-exact interior cut cannot be done by
+stream copy: open-GOP H.264 keyframes sit too far apart and a copy overruns the
+cut to the next one, drifting audio and picture apart by over a second across a
+race. One re-encode keeps them locked. In the dub workflow the cut video is
+only matched on and then discarded, so a fast preset here costs nothing.
 
 Usage:
   python3 reclamevrij.py "race.mkv"                 # detect + write .noads.mkv
@@ -30,7 +33,7 @@ import tempfile
 
 import numpy as np
 
-from smartcut import find_idr_after, probe_streams, run
+from smartcut import probe_streams, run
 
 # --- scan resolution (shared by every profile) ------------------------------
 _SCAN_W, _SCAN_H = 320, 180   # analysis resolution (6x6 grid = 53x30 px cells)
@@ -141,11 +144,7 @@ def _keeps(ivals, dur):
     return keeps
 
 
-def _video_segment(path, a, b, video, codec, tmp, i):
-    """Video for the kept range [a, b): re-encode only [a, next-keyframe),
-    stream-copy the rest. This is smartcut's trick applied to one segment."""
-    idr = find_idr_after(path, a, tmp)
-    parts = []
+def _color_args(video):
     color = []
     for flag, key in (("-color_range", "color_range"),
                       ("-colorspace", "color_space"),
@@ -153,109 +152,96 @@ def _video_segment(path, a, b, video, codec, tmp, i):
                       ("-color_primaries", "color_primaries")):
         if video.get(key):
             color += [flag, video[key]]
-    enc = ["-c:v", codec, "-crf", "16", "-pix_fmt", video["pix_fmt"]]
-    if codec == "libx264" and video.get("profile"):
-        enc += ["-profile:v", video["profile"].lower().replace(" ", "")]
-        if video.get("level"):
-            enc += ["-level", str(video["level"] / 10)]
+    return color
 
-    end = min(idr, b)
-    if end - a > 0.01:  # short re-encoded head from the cut to the keyframe
-        head = os.path.join(tmp, f"v{i}_head.mkv")
-        run(["ffmpeg", "-v", "error", "-y", "-copyts",
-             "-ss", f"{max(0.0, a - 5):.3f}", "-i", path,
-             "-vf", f"select='between(t,{a:.4f},{end - 0.0005:.4f})',"
-                    f"setpts=PTS-STARTPTS",
-             "-map", "0:v:0", "-an", "-sn", *enc, *color,
-             "-video_track_timescale", "1000", head])
-        parts.append(head)
-    if b - idr > 0.01:  # bit-for-bit copy of the whole-GOP interior
-        tail = os.path.join(tmp, f"v{i}_tail.mkv")
-        run(["ffmpeg", "-v", "error", "-y", "-ss", f"{idr + 0.15:.3f}",
-             "-i", path, "-t", f"{b - idr:.3f}", "-map", "0:v:0",
-             "-an", "-sn", "-c", "copy",
-             "-video_track_timescale", "1000", tail])
-        parts.append(tail)
 
-    if len(parts) == 1:
-        return parts[0]
-    lst = os.path.join(tmp, f"v{i}_list.txt")
+def _cut_subs(path, keeps, idx, tmp):
+    """Cut one subtitle stream to the kept ranges. Timed text carries exact
+    timestamps, so a per-range copy joined with the concat demuxer does not
+    drift the way stream-copied audio does."""
+    parts = []
+    for k, (a, b) in enumerate(keeps):
+        part = os.path.join(tmp, f"sub{idx}_{k}.mks")
+        run(["ffmpeg", "-v", "error", "-y", "-i", path, "-ss", f"{a:.3f}",
+             "-t", f"{b - a:.3f}", "-map", f"0:s:{idx}", "-c", "copy",
+             "-f", "matroska", part])
+        parts.append(part)
+    lst = os.path.join(tmp, f"sub{idx}_list.txt")
     with open(lst, "w") as f:
         for p in parts:
             f.write(f"file '{p}'\n")
-    joined = os.path.join(tmp, f"v{i}.mkv")
+    out = os.path.join(tmp, f"subs{idx}.mks")
     run(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0",
-         "-i", lst, "-c", "copy", joined])
-    return joined
+         "-i", lst, "-c", "copy", "-f", "matroska", out])
+    return out
 
 
-def _segment(path, a, b, streams, video, codec, tmp, i):
-    """One kept range as a self-contained MKV: near-lossless video plus
-    stream-copied audio/subtitles, each cut with output seeking (accurate to
-    ~one audio frame, and never re-timed against the video keyframes)."""
-    vid = _video_segment(path, a, b, video, codec, tmp, i)
-    inputs, meta, a_i, s_i = [vid], [], 0, 0
-    for s in streams:
-        tags = s.get("tags", {})
-        if s["codec_type"] == "audio":
-            part = os.path.join(tmp, f"s{i}_a{a_i}.mka")
-            run(["ffmpeg", "-v", "error", "-y", "-i", path,
-                 "-ss", f"{a:.3f}", "-t", f"{b - a:.3f}",
-                 "-map", f"0:a:{a_i}", "-c", "copy", part])
-            for k in ("language", "title"):
-                if tags.get(k):
-                    meta += [f"-metadata:s:a:{a_i}", f"{k}={tags[k]}"]
-            meta += [f"-disposition:a:{a_i}",
-                     "default" if s.get("disposition", {}).get("default") else "0"]
-            inputs.append(part)
-            a_i += 1
-        elif s["codec_type"] == "subtitle":
-            part = os.path.join(tmp, f"s{i}_s{s_i}.mks")
-            run(["ffmpeg", "-v", "error", "-y", "-i", path,
-                 "-ss", f"{a:.3f}", "-t", f"{b - a:.3f}",
-                 "-map", f"0:s:{s_i}", "-c", "copy", "-f", "matroska", part])
-            for k in ("language", "title"):
-                if tags.get(k):
-                    meta += [f"-metadata:s:s:{s_i}", f"{k}={tags[k]}"]
-            inputs.append(part)
-            s_i += 1
-    seg = os.path.join(tmp, f"seg{i}.mkv")
-    cmd = ["ffmpeg", "-v", "error", "-y"]
-    for p in inputs:
-        cmd += ["-i", p]
-    cmd += ["-map", "0:v:0"]
-    for j in range(1, len(inputs)):
-        cmd += ["-map", f"{j}:0"]
-    run(cmd + ["-c", "copy", *meta, seg])
-    return seg
+def carve(path, ivals, output, crf=20, preset="veryfast"):
+    """Remove the reclame intervals, cutting every stream A/V-locked.
 
-
-def carve(path, ivals, output, crf=None):
-    """Remove the reclame intervals near-losslessly: each kept race segment is
-    cut smartcut-style (only the sub-second head up to the next keyframe is
-    re-encoded), then all segments are concatenated with a pure stream copy."""
+    A frame-exact *interior* cut cannot be done reliably by stream copy: with
+    open-GOP H.264 the seekable keyframes sit far apart, so a copy ending inside
+    a GOP overruns the cut point to the next keyframe — and that overrun is what
+    drifts audio and picture apart (up to a second and a half by the end of a
+    race). So the cut is one filter pass instead: `trim`/`atrim` slice video and
+    every audio track on the same [start, end) ranges and `concat` joins them,
+    which re-encodes the video. In the dub workflow that video only ever exists
+    to be matched on and is then discarded (the finished file carries the
+    reference's picture), so a fast, good-enough re-encode here costs nothing.
+    Subtitles keep their exact timestamps and are cut per range and muxed in.
+    """
     dur = _duration(path)
     keeps = _keeps(ivals, dur)
     streams = probe_streams(path)
     video = [s for s in streams if s["codec_type"] == "video"
              and s.get("codec_name") not in ("mjpeg", "png")][0]
-    codec = {"h264": "libx264", "hevc": "libx265"}.get(video["codec_name"])
-    if not codec:
-        sys.exit(f"unsupported video codec: {video['codec_name']}")
+    codec = {"hevc": "libx265"}.get(video["codec_name"], "libx264")
+    audios = [s for s in streams if s["codec_type"] == "audio"]
+    subs = [s for s in streams if s["codec_type"] == "subtitle"]
 
-    tmp = tempfile.mkdtemp(prefix="reclamevrij-")
-    segs = []
     for i, (a, b) in enumerate(keeps):
         print(f"  segment {i + 1}/{len(keeps)}: {_mmss(a)}-{_mmss(b)} "
               f"({b - a:.0f}s)")
-        segs.append(_segment(path, a, b, streams, video, codec, tmp, i))
 
-    lst = os.path.join(tmp, "concat.txt")
-    with open(lst, "w") as f:
-        for s in segs:
-            f.write(f"file '{s}'\n")
-    run(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0",
-         "-i", lst, "-c", "copy", "-map_metadata", "0", output])
+    n = len(keeps)
+    fc = [f"[0:v:0]trim={a:.4f}:{b:.4f},setpts=PTS-STARTPTS[v{k}]"
+          for k, (a, b) in enumerate(keeps)]
+    fc.append("".join(f"[v{k}]" for k in range(n)) + f"concat=n={n}:v=1:a=0[vout]")
+    maps, meta = ["-map", "[vout]"], []
+    for ai in range(len(audios)):
+        fc += [f"[0:a:{ai}]atrim={a:.4f}:{b:.4f},asetpts=PTS-STARTPTS[a{ai}_{k}]"
+               for k, (a, b) in enumerate(keeps)]
+        fc.append("".join(f"[a{ai}_{k}]" for k in range(n)) +
+                  f"concat=n={n}:v=0:a=1[aout{ai}]")
+        maps += ["-map", f"[aout{ai}]"]
+        tags = audios[ai].get("tags", {})
+        for key in ("language", "title"):
+            if tags.get(key):
+                meta += [f"-metadata:s:a:{ai}", f"{key}={tags[key]}"]
+        meta += [f"-disposition:a:{ai}", "default"
+                 if audios[ai].get("disposition", {}).get("default") else "0"]
+
+    tmp = tempfile.mkdtemp(prefix="reclamevrij-")
+    av = os.path.join(tmp, "av.mkv") if subs else output
+    print(f"  cutting {n} segment(s) A/V-locked (x264 crf {crf}, {preset})...")
+    run(["ffmpeg", "-v", "error", "-y", "-i", path,
+         "-filter_complex", ";".join(fc), *maps,
+         "-c:v", codec, "-crf", str(crf), "-preset", preset,
+         "-pix_fmt", video["pix_fmt"], *_color_args(video),
+         "-c:a", "aac", "-b:a", "192k", *meta, av])
+
+    if subs:
+        cmd, smeta = ["ffmpeg", "-v", "error", "-y", "-i", av], []
+        for si in range(len(subs)):
+            cmd += ["-i", _cut_subs(path, keeps, si, tmp)]
+            tags = subs[si].get("tags", {})
+            for key in ("language", "title"):
+                if tags.get(key):
+                    smeta += [f"-metadata:s:s:{si}", f"{key}={tags[key]}"]
+        cmd += ["-map", "0"]
+        for si in range(len(subs)):
+            cmd += ["-map", f"{si + 1}:0"]
+        run(cmd + ["-c", "copy", *smeta, output])
 
 
 def main():
@@ -269,6 +255,10 @@ def main():
                     help="list the available profiles and exit")
     ap.add_argument("--scan-only", action="store_true",
                     help="detect and print breaks, do not write a file")
+    ap.add_argument("--crf", type=int, default=20,
+                    help="video quality of the re-encode (lower=better, def 20)")
+    ap.add_argument("--preset", default="veryfast",
+                    help="x264/x265 speed preset (default veryfast)")
     a = ap.parse_args()
 
     if a.list_profiles:
@@ -293,8 +283,8 @@ def main():
         return
 
     out = a.output or os.path.splitext(a.input)[0] + ".noads.mkv"
-    print(f"\nnear-lossless knippen (alleen keyframe-randen encoden) -> {out}")
-    carve(a.input, ivals, out)
+    print(f"\nA/V-locked knippen -> {out}")
+    carve(a.input, ivals, out, a.crf, a.preset)
     print(f"klaar: {out}  (~{(dur - total)/60:.1f} min reclamevrij)")
 
 
