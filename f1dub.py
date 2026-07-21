@@ -140,7 +140,7 @@ def main():
     ap.add_argument("--bbc", help="BBC race video / reference")
     ap.add_argument("--fx", help="world-feed FX audio")
     ap.add_argument("-o", "--output", help="final file (default: alongside BBC)")
-    ap.add_argument("--dub-title", default="RTL GP (Olav Mol - Allard Kalff)")
+    ap.add_argument("--dub-title", default="RTL GP (Olav Mol)")
     ap.add_argument("--bbc-title",
                     default="BBC One HD (Martin Brundle - David Coulthard)")
     ap.add_argument("--no-av1", action="store_true",
