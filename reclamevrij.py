@@ -26,7 +26,9 @@ Usage:
   python3 reclamevrij.py --list-profiles            # show the layouts
 """
 import argparse
+import atexit
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -222,6 +224,7 @@ def carve(path, ivals, output, crf=20, preset="veryfast"):
                  if audios[ai].get("disposition", {}).get("default") else "0"]
 
     tmp = tempfile.mkdtemp(prefix="reclamevrij-")
+    atexit.register(shutil.rmtree, tmp, ignore_errors=True)  # never leak temp
     av = os.path.join(tmp, "av.mkv") if subs else output
     print(f"  cutting {n} segment(s) A/V-locked (x264 crf {crf}, {preset})...")
     run(["ffmpeg", "-v", "error", "-y", "-i", path,

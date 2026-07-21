@@ -20,8 +20,10 @@ Usage:
   python3 smartcut.py <input.mkv> <cut_seconds> [-o output.mkv]
 """
 import argparse
+import atexit
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -63,6 +65,7 @@ def smart_cut(input_path, cut, output, crf=16):
     args.input, args.cut, args.crf = input_path, cut, crf
     out = output
     tmp = tempfile.mkdtemp(prefix="smartcut-")
+    atexit.register(shutil.rmtree, tmp, ignore_errors=True)  # never leak temp
 
     streams = probe_streams(args.input)
     video = [s for s in streams if s["codec_type"] == "video"

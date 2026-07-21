@@ -30,8 +30,10 @@ Usage:
   python3 dubtail.py <dub_file> <reference_file> [options]
 """
 import argparse
+import atexit
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1696,6 +1698,7 @@ def main():
            or os.path.splitext(args.ref)[0] + f".{dub_lang}-sync.mkv")
     do_mux = not out.lower().endswith(".ac3")
     tmp = tempfile.mkdtemp(prefix="dubtail-")
+    atexit.register(shutil.rmtree, tmp, ignore_errors=True)  # never leak temp
     nl_wav, en_wav = os.path.join(tmp, "nl.wav"), os.path.join(tmp, "en.wav")
     ac3_out = os.path.join(tmp, "dub-sync.ac3") if do_mux else out
 
