@@ -383,6 +383,34 @@ open-GOP I-frames that look like keyframes but cannot start a stream copy
 input-side seeking that snaps to video keyframes and silently prepends up to
 a couple of seconds of extra audio to a stream-copied track.
 
+## Companion: reclamevrij.py
+
+Dubtail's `--drop-ads` handles picture-in-picture breaks *while syncing a pair*.
+`reclamevrij.py` is the standalone case: a single RTL GP Formula 1 recording,
+no dub, no reference — just strip the ad breaks out of the one file.
+
+RTL never cuts to a full-screen commercial. It shrinks the race into a small
+window top-left and plays the ad in a yellow-framed box on the right, with
+"reclame" in the corner. Black-frame and silence detectors never fire on that,
+so a general commercial detector misses every break. But the yellow RTL GP
+frame is a rock-solid signal: its top and bottom borders sit where the race
+itself almost never puts saturated yellow. The tool scans once at 1 fps,
+measures the yellow fraction in those two border bands, and marks the stretches
+where the frame is present — race graphics, which are also yellow, sit outside
+those bands and are ignored.
+
+```bash
+python3 reclamevrij.py "GP Australie 2011 - Race.mkv"   # -> .noads.mkv
+python3 reclamevrij.py "race.mkv" --scan-only           # just list the breaks
+```
+
+The cut is near-lossless, on smartcut's terms: each kept race segment re-encodes
+only the sub-second head up to its next keyframe and stream-copies the rest,
+audio cut per segment with output seeking, everything joined with a pure stream
+copy. A two-hour race is carved in a couple of minutes. One caveat inherent to
+the format: during a break the race really is still running in the corner, so
+removing the break removes that slice of race with it.
+
 ## Known limits
 
 - One dub track per run. For multiple commentary feeds, run once per feed and
