@@ -106,7 +106,9 @@ def discover(round_no, d):
                         exclude=("NL+FX",)))
     # FX: "Formula 1 2011 - Round 01 - ... Grand Prix ....mkv"
     fx = one_match(os.path.join(d, f"Formula 1 2011 - Round {nn} *.mkv"))
-    return nl, bbc, fx
+    # a pre-cut noads, if the NL original has been removed to save space
+    noads = one_match(os.path.join(d, f"{nn}x02*.noads.mkv"))
+    return nl, bbc, fx, noads
 
 
 def dubtail_step(name, dub, ref, out, extra, report):
@@ -149,30 +151,36 @@ def main():
     a = ap.parse_args()
 
     nl, bbc, fx = a.nl, a.bbc, a.fx
+    predone = None                       # a pre-cut noads (NL original may be gone)
     if a.round is not None:
         print(f"discovering round {a.round} in {a.dir} ...")
-        dnl, dbbc, dfx = discover(a.round, a.dir)
-        nl, bbc, fx = nl or dnl, bbc or dbbc, fx or dfx
-    missing = [n for n, v in (("NL", nl), ("BBC", bbc), ("FX", fx)) if not v]
+        dnl, dbbc, dfx, dnoads = discover(a.round, a.dir)
+        nl, bbc, fx, predone = nl or dnl, bbc or dbbc, fx or dfx, dnoads
+    if nl and not predone:
+        cand = os.path.splitext(nl)[0] + ".noads.mkv"
+        predone = cand if os.path.exists(cand) else None
+    # the NL original OR an already-cut noads satisfies the "NL" requirement
+    missing = [n for n, v in (("NL/noads", nl or predone),
+                              ("BBC", bbc), ("FX", fx)) if not v]
     if missing:
         sys.exit(f"could not resolve: {', '.join(missing)}. "
                  f"Pass them with --nl/--bbc/--fx.")
-    for label, p in (("NL ", nl), ("BBC", bbc), ("FX ", fx)):
+    for label, p in (("NL ", nl or f"(origineel weg; noads: {predone})"),
+                     ("BBC", bbc), ("FX ", fx)):
         print(f"  {label} {p}")
 
     base = a.output or os.path.splitext(bbc)[0] + ".NL+FX.mkv"
     stem = os.path.splitext(base)[0]
-    noads = stem + ".__noads.mkv"
     ref = stem + ".__ref.mkv"
     dubbed = base if a.no_av1 or video_codec(bbc) == "av1" else stem + ".__h264.mkv"
     scratch = stem + ".__report.json"
 
-    # 1. strip ads (reuse a pre-made .noads.mkv if one is already there)
-    premade = os.path.splitext(nl)[0] + ".noads.mkv"
-    if os.path.exists(premade):
-        print(f"\n=== 1. reclame (hergebruik {os.path.basename(premade)}) ===")
-        noads = premade
+    # 1. strip ads (reuse an already-cut noads if present; else cut the NL)
+    if predone:
+        print(f"\n=== 1. reclame (hergebruik {os.path.basename(predone)}) ===")
+        noads = predone
     else:
+        noads = stem + ".__noads.mkv"
         print("\n=== 1. reclame verwijderen ===")
         if sh([sys.executable, os.path.join(HERE, "reclamevrij.py"),
                nl, "-o", noads]).returncode != 0:
@@ -203,7 +211,7 @@ def main():
 
     if not a.keep_temp:
         for t in (ref, scratch, dubbed if dubbed != base else None,
-                  noads if noads != premade else None):
+                  noads if not predone else None):   # keep a reused noads
             if t and os.path.exists(t):
                 os.remove(t)
 
