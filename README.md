@@ -402,7 +402,14 @@ those bands and are ignored.
 ```bash
 python3 reclamevrij.py "GP Australie 2011 - Race.mkv"   # -> .noads.mkv
 python3 reclamevrij.py "race.mkv" --scan-only           # just list the breaks
+python3 reclamevrij.py --list-profiles                  # available ad layouts
 ```
+
+Each broadcaster's layout is a named `--profile` (`rtlgp` is the default and,
+for now, the only one). A profile is just its accent colour and the grid zones
+where its ad frame keeps that colour — adding another zender is a line of data
+plus one grid measurement, no new plumbing. The same `rtlgp` profile lifts the
+breaks cleanly out of every 2011 race tested, so it is not overfit to one file.
 
 The cut is near-lossless, on smartcut's terms: each kept race segment re-encodes
 only the sub-second head up to its next keyframe and stream-copies the rest,
