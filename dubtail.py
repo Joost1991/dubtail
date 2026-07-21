@@ -1917,8 +1917,16 @@ def main():
 
     print("[6/6] verifying..." + (" (filled stretches excluded)"
                                   if fill_gain else ""))
-    vconf, res = verify(out_audio, aud_en,
-                        en_silent if fill_gain else None)
+    try:
+        vconf, res = verify(out_audio, aud_en,
+                            en_silent if fill_gain else None)
+    except MemoryError:
+        # The output is already muxed; only the self-check ran out of memory
+        # (the full-length correlation on a 2h race). Skip it rather than lose
+        # the run — the report, with the offset curve, is still worth writing.
+        print("      verification SKIPPED: out of memory for the full-length "
+              "correlation (the output itself is complete)")
+        vconf, res = np.empty((0, 2)), np.array([])
     plaus = np.abs(res) < 1.0  # >1s = window matched elsewhere (repeated music)
     ok = np.abs(res[plaus]) < 0.05
     if len(res):
