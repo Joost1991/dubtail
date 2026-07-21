@@ -140,7 +140,9 @@ def main():
     ap.add_argument("--bbc", help="BBC race video / reference")
     ap.add_argument("--fx", help="world-feed FX audio")
     ap.add_argument("-o", "--output", help="final file (default: alongside BBC)")
-    ap.add_argument("--dub-title", default="RTL GP")
+    ap.add_argument("--dub-title", default="RTL GP (Olav Mol - Allard Kalff)")
+    ap.add_argument("--bbc-title",
+                    default="BBC One HD (Martin Brundle - David Coulthard)")
     ap.add_argument("--no-av1", action="store_true",
                     help="stop after dubtail; do not AV1-encode an H.264 result")
     ap.add_argument("--keep-temp", action="store_true")
@@ -179,7 +181,7 @@ def main():
     # 2. FX -> BBC timeline
     if not dubtail_step("2. FX op BBC-tijdlijn", fx, bbc, ref,
                         ["--dub-lang", "zxx", "--dub-title", "FX",
-                         "--ref-lang", "eng", "--ref-title", "BBC One HD"],
+                         "--ref-lang", "eng", "--ref-title", a.bbc_title],
                         scratch):
         sys.exit("pass 1 produced no usable reference")
 
