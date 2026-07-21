@@ -98,12 +98,12 @@ def discover(round_no, d):
     # NL: "01x02 - GP Australie 2011 - Race.mkv"
     nl = one_match(os.path.join(d, f"{nn}x02*.mkv"),
                    exclude=(".noads", ".NL+FX", ".part", ".dubbed"))
-    # BBC: "Formula1.2011.Round01.Australia.Race.BBCOneHD...x264...mkv",
-    # else the already-encoded "...av1.mkv"
-    bbc = one_match(os.path.join(d, f"Formula1.2011.Round{nn}.*x264*.mkv"))
-    if not bbc:
-        bbc = one_match(os.path.join(d, f"Formula1.2011.Round{nn}.*av1*.mkv"),
-                        exclude=("NL+FX",))
+    # BBC: prefer the race chapter ("...x264...Chapter_02.mkv") over the full
+    # broadcast; else any x264; else the already-encoded "...av1.mkv".
+    bbc = (one_match(os.path.join(d, f"Formula1.2011.Round{nn}.*x264*Chapter*.mkv"))
+           or one_match(os.path.join(d, f"Formula1.2011.Round{nn}.*x264*.mkv"))
+           or one_match(os.path.join(d, f"Formula1.2011.Round{nn}.*av1*.mkv"),
+                        exclude=("NL+FX",)))
     # FX: "Formula 1 2011 - Round 01 - ... Grand Prix ....mkv"
     fx = one_match(os.path.join(d, f"Formula 1 2011 - Round {nn} *.mkv"))
     return nl, bbc, fx
