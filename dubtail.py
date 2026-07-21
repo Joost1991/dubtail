@@ -80,6 +80,11 @@ AD_IMG_MAX = 0.20
 AD_PAD_S = 3.0            # widen each break a little, for window blur at edges
 AD_GROW_S = 45.0          # cap on how far edge refinement may walk from a cell
 AD_REFINE_STEP = 5.0      # step size for walking a break edge to its true bound
+# Fraction of the dub frame that must be the station's ad graphic (RTL's yellow
+# "reclame" frame) to read as a break. Measured on 2010 F1: ad breaks ~0.24,
+# racing <0.03. Only ever consulted where the bass is already low, so a yellow
+# car or trackside board — which keeps its engine sound — cannot trip it.
+AD_GRAPHIC_MIN = 0.08
 
 
 def run(cmd, **kw):
@@ -1178,6 +1183,34 @@ def image_ncc_window(en_path, nl_path, ref_t, dub_t, span, nl_a, n=4):
     return float(np.median(vals)) if vals else None
 
 
+def ad_graphic_fraction(nl_path, dub_t, span, nl_a, n=4):
+    """Fraction of the dub frame taken up by a broadcaster's ad-break graphic.
+
+    The Comskip signal: a station overlays a distinctive full-screen graphic
+    during commercials, and its presence — not any correlation — is what marks
+    the break. RTL's races wrap a shrunken race window in a large saturated
+    yellow "reclame" frame; that yellow blankets a quarter of the picture
+    through the break and is all but absent from the racing, so it catches the
+    picture-in-picture ads that image correlation cannot, where the race in the
+    corner keeps the frames matching. Broadcaster-specific by nature: on
+    material without such a graphic it simply reads ~0 and changes nothing.
+    """
+    fracs = []
+    for k in range(n):
+        t = (dub_t + (k + 0.5) * span / n) * nl_a
+        p = run(["ffmpeg", "-v", "error", "-ss", f"{max(0.0, t):.3f}",
+                 "-i", nl_path, "-frames:v", "1", "-vf", "scale=160:90",
+                 "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+        a = np.frombuffer(p.stdout, np.uint8)
+        if a.size < 160 * 90 * 3:
+            continue
+        rgb = a[:160 * 90 * 3].reshape(-1, 3).astype(int)
+        R, G, B = rgb[:, 0], rgb[:, 1], rgb[:, 2]
+        yellow = (R > 170) & (G > 120) & (B < 90) & (np.abs(R - G) < 70)
+        fracs.append(float(yellow.mean()))
+    return float(np.median(fracs)) if fracs else 0.0
+
+
 def detect_ads(segments, en_wav, nl_wav, en_path, nl_path, nl_a):
     """Find ad-break windows sitting inside placed dub segments.
 
@@ -1230,20 +1263,41 @@ def detect_ads(segments, en_wav, nl_wav, en_path, nl_path, nl_a):
         rs = medfilt(np.array(rs), smooth)
         ts = np.array(ts)
 
-        # per-cell verdict across the segment: an ad cell has both bass and
-        # image low. The image is only sampled where the bass is already low,
-        # which is a small fraction of the race, so the frame grabs stay cheap.
-        cells = []
+        # score each cell: bass from the smoothed curve, and — only where the
+        # bass is already low, a small slice of the race, so the frame grabs
+        # stay cheap — the image against the reference and the ad-graphic
+        # fraction in the dub. Two independent ways to see a break: it does not
+        # look like the race, or it wears the station's ad graphic.
+        gs, basses, imgs, yels = [], [], [], []
         g = r0
         while g + AD_CELL_S <= r1:
             bass = float(rs[min(np.searchsorted(ts, g), len(rs) - 1)])
-            is_ad, img = False, None
+            img, yel = None, 0.0
             if bass < AD_CORR_FIND:
                 img = image_ncc_window(en_path, nl_path, g, g - off,
                                        AD_CELL_S, nl_a)
-                is_ad = img is not None and img < AD_IMG_MAX
-            cells.append((g, is_ad, bass, img))
+                yel = ad_graphic_fraction(nl_path, g - off, AD_CELL_S, nl_a)
+            gs.append(g)
+            basses.append(bass)
+            imgs.append(img)
+            yels.append(yel)
             g += AD_CELL_S
+        # smooth the image over a few cells before judging it. A picture-in-
+        # picture ad keeps a shrunken race in one corner, and that corner
+        # flickers into correlation frame by frame; taken cell by cell the
+        # image jumps above the line and back, splintering one break into stubs
+        # too short to count. A short median rides through the flicker without
+        # blending in the race beside the break, whose frames sit far higher
+        # and stay there. Cells the bass never marked count as race (1.0).
+        iarr = np.array([1.0 if v is None else v for v in imgs])
+        if len(iarr) >= 3:
+            iarr = medfilt(iarr, 3)
+        cells = []
+        for k, g in enumerate(gs):
+            is_ad = basses[k] < AD_CORR_FIND and (
+                (imgs[k] is not None and iarr[k] < AD_IMG_MAX)
+                or yels[k] > AD_GRAPHIC_MIN)
+            cells.append((g, is_ad, basses[k], imgs[k]))
 
         # bridge a lone non-ad cell between ad cells: a commercial break is one
         # stretch, and a single frame-window that happens to correlate (a cut
@@ -1265,12 +1319,13 @@ def detect_ads(segments, en_wav, nl_wav, en_path, nl_path, nl_a):
             the ad and the race scores mixed and falls the wrong side. Step in
             AD_REFINE_STEP increments while both signals still read ad — the
             bass fails to match the race AND the picture does not either — and
-            stop the moment the race comes back on either. That lands the cut on
-            the real boundary: it will not eat the racing beside a break (the
-            picture stops it, as at a replay before the ad), nor leave the tail
-            standing (it follows the ad's own frames back to the race).
+            stop when the race comes back. One stray step is forgiven: the ad's
+            shrunken race-corner flickers into correlation for a frame or two,
+            and a single high reading must not cut the walk short and strand the
+            rest of the ad — only a second confirms the race is really back.
             """
             t = edge
+            misses = 0
             while abs(t - edge) < AD_GROW_S:
                 nt = t + step_dir * AD_REFINE_STEP
                 w0 = min(t, nt)
@@ -1279,8 +1334,17 @@ def detect_ads(segments, en_wav, nl_wav, en_path, nl_path, nl_a):
                 bass = float(np.interp(w0 + AD_REFINE_STEP / 2, ts, rs))
                 img = image_ncc_window(en_path, nl_path, w0, w0 - off,
                                        AD_REFINE_STEP, nl_a, n=3)
-                if bass < AD_CORR_FIND and img is not None and img < AD_IMG_MAX:
+                yel = ad_graphic_fraction(nl_path, w0 - off, AD_REFINE_STEP,
+                                          nl_a, n=2)
+                ad = bass < AD_CORR_FIND and (
+                    (img is not None and img < AD_IMG_MAX)
+                    or yel > AD_GRAPHIC_MIN)
+                if ad:
                     t = nt
+                    misses = 0
+                elif misses == 0 and bass < AD_CORR_FIND:
+                    t = nt          # forgive one flicker while the bass holds
+                    misses += 1
                 else:
                     break
             return t
