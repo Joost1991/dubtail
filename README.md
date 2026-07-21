@@ -418,6 +418,29 @@ copy. A two-hour race is carved in a couple of minutes. One caveat inherent to
 the format: during a break the race really is still running in the corner, so
 removing the break removes that slice of race with it.
 
+## Companion: f1dub.py
+
+`f1dub.py` chains the whole RTL GP archive workflow into one command per race.
+A race has three sources — the RTL GP broadcast (Dutch, with ad breaks), the
+BBC race video (the reference), and the world-feed FX audio — and the wrapper
+runs, in order: `reclamevrij.py` to strip the ads, dubtail once to align FX
+onto the BBC timeline, dubtail again to place the Dutch commentary and fill its
+gaps from FX, and finally your `av1_nvenc` encode — but only when the BBC
+source is still H.264, since if it is already AV1 the second pass stream-copied
+it and the job is done.
+
+```bash
+python3 f1dub.py 2                    # auto-find round 2's three files in --dir
+python3 f1dub.py --nl a.mkv --bbc b.mkv --fx c.mkv -o out.mkv
+```
+
+Run it on the H.264 source *before* the AV1 encode: dubtail only decodes the
+video to match on it, and H.264 decodes far faster than AV1, so the encode you
+were doing anyway becomes the last step — now carrying the Dutch and FX tracks.
+It judges each dubtail pass by its output file rather than its exit code,
+because dubtail's self-verification can exhaust memory on a two-hour race, but
+only after the muxed output is already written.
+
 ## Known limits
 
 - One dub track per run. For multiple commentary feeds, run once per feed and
