@@ -100,8 +100,10 @@ def discover(round_no, d):
                    exclude=(".noads", ".NL+FX", ".part", ".dubbed"))
     # BBC: prefer the race chapter ("...x264...Chapter_02.mkv") over the full
     # broadcast; else any x264; else the already-encoded "...av1.mkv".
-    bbc = (one_match(os.path.join(d, f"Formula1.2011.Round{nn}.*x264*Chapter*.mkv"))
-           or one_match(os.path.join(d, f"Formula1.2011.Round{nn}.*x264*.mkv"))
+    bbc = (one_match(os.path.join(d, f"Formula1.2011.Round{nn}.*x264*Chapter*.mkv"),
+                     exclude=("NL+FX",))
+           or one_match(os.path.join(d, f"Formula1.2011.Round{nn}.*x264*.mkv"),
+                        exclude=("NL+FX",))
            or one_match(os.path.join(d, f"Formula1.2011.Round{nn}.*av1*.mkv"),
                         exclude=("NL+FX",)))
     # FX: "Formula 1 2011 - Round 01 - ... Grand Prix ....mkv"
@@ -174,6 +176,7 @@ def main():
     ref = stem + ".__ref.mkv"
     dubbed = base if a.no_av1 or video_codec(bbc) == "av1" else stem + ".__h264.mkv"
     scratch = stem + ".__report.json"
+    report = stem + ".report.json"    # pass-2 report, kept (drives QC tooling)
 
     # 1. strip ads (reuse an already-cut noads if present; else cut the NL)
     if predone:
@@ -198,7 +201,7 @@ def main():
                         ["--dub-default", "--dub-lang", "nld",
                          "--dub-title", a.dub_title,
                          "--ref-lang", "zxx", "--ref-title", "FX"],
-                        scratch):
+                        report):
         sys.exit("pass 2 produced no usable output")
 
     # 4. AV1 encode, only if we are not already AV1
