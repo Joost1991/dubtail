@@ -94,6 +94,20 @@ def duration(path):
         return 0.0
 
 
+def audio_tracks(path):
+    """-> [(absolute stream index, language)] for every audio stream."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a",
+                        "-show_entries", "stream=index:stream_tags=language",
+                        "-of", "csv=p=0", path], capture_output=True, text=True)
+    out = []
+    for line in r.stdout.strip().splitlines():
+        parts = line.split(",")
+        if parts and parts[0].strip().isdigit():
+            out.append((int(parts[0]),
+                        parts[1].strip().lower() if len(parts) > 1 else ""))
+    return out
+
+
 def video_codec(path):
     r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
                         "-show_entries", "stream=codec_name", "-of",
@@ -177,9 +191,20 @@ def transcribe(src, srt_path, model="large-v2", window=None):
     r = sh([WHISPER, work, "--model", model, *WHISPER_FLAGS,
             "--output_format", "srt", "--output_dir", outdir],
            quiet=window is not None, capture_output=True)
-    produced = os.path.join(outdir, os.path.splitext(os.path.basename(work))[0] + ".srt")
-    if r.returncode != 0 or not os.path.exists(produced):
+    produced = os.path.join(outdir,
+                            os.path.splitext(os.path.basename(work))[0] + ".srt")
+    # Judge it by the transcript, not by the exit code — same rule this wrapper
+    # already applies to dubtail. A long run has been seen to write a complete
+    # SRT and still exit non-zero, and throwing that away silently cost a race
+    # its speech-accurate cuts.
+    if not os.path.exists(produced):
+        tail = (r.stderr or b"")[-300:].decode("utf-8", "replace").strip()
+        print(f"  ! whisper gaf geen transcript (exit {r.returncode}); "
+              f"verwacht: {produced}" + (f"\n    {tail}" if tail else ""))
         return None
+    if r.returncode != 0:
+        print(f"  transcript is er wel, ondanks exit {r.returncode} — "
+              f"wordt gebruikt")
     if os.path.abspath(produced) != os.path.abspath(srt_path):
         os.replace(produced, srt_path)
     return srt_path
@@ -307,6 +332,13 @@ def main():
     ap.add_argument("--check-only", action="store_true",
                     help="do not build anything: run the seam check on a race "
                          "that is already finished (audits the back catalogue)")
+    ap.add_argument("--refit", nargs="?", const="auto", metavar="FINISHED",
+                    help="rebuild the NL track on top of a race that is already "
+                         "finished, reusing its video, its BBC track and its FX "
+                         "track. Skips the FX alignment and the AV1 encode "
+                         "entirely — the picture is copied, not re-encoded. Use "
+                         "this to re-cut the back catalogue; writes "
+                         "'.NL+FX.refit.mkv' so the original stays put")
     ap.add_argument("--noads-width", type=int, default=640,
                     help="width of the cut NL video (default 640): it is only "
                          "ever matched on and then discarded, so 1080p is "
@@ -323,17 +355,30 @@ def main():
     if nl and not predone:
         cand = os.path.splitext(nl)[0] + ".noads.mkv"
         predone = cand if os.path.exists(cand) else None
+    # --refit takes its picture, BBC track and FX from a finished race, so no
+    # separate FX source is needed and nothing has to be aligned or encoded again
+    finished = None
+    if a.refit:
+        finished = (a.refit if a.refit != "auto"
+                    else os.path.splitext(bbc)[0] + ".NL+FX.mkv" if bbc else None)
+        if not (finished and os.path.exists(finished)):
+            sys.exit(f"--refit: geen afgeronde race gevonden ({finished})")
+        print(f"  REFIT op {os.path.basename(finished)}")
+
     # the NL original OR an already-cut noads satisfies the "NL" requirement
-    missing = [n for n, v in (("NL/noads", nl or predone),
-                              ("BBC", bbc), ("FX", fx)) if not v]
+    need = [("NL/noads", nl or predone), ("BBC", bbc)]
+    if not finished:
+        need.append(("FX", fx))
+    missing = [n for n, v in need if not v]
     if missing:
         sys.exit(f"could not resolve: {', '.join(missing)}. "
                  f"Pass them with --nl/--bbc/--fx.")
     for label, p in (("NL ", nl or f"(origineel weg; noads: {predone})"),
-                     ("BBC", bbc), ("FX ", fx)):
+                     ("BBC", bbc), ("FX ", finished or fx)):
         print(f"  {label} {p}")
 
-    base = a.output or os.path.splitext(bbc)[0] + ".NL+FX.mkv"
+    base = a.output or os.path.splitext(bbc)[0] + \
+        (".NL+FX.refit.mkv" if finished else ".NL+FX.mkv")
     stem = os.path.splitext(base)[0]
 
     if a.check_only:
@@ -346,7 +391,8 @@ def main():
               "  ".join(f"{hms(r[1])}/{hms(r[2])}" for r in rows))
         return
     ref = stem + ".__ref.mkv"
-    dubbed = base if a.no_av1 or video_codec(bbc) == "av1" else stem + ".__h264.mkv"
+    dubbed = base if (finished or a.no_av1 or video_codec(bbc) == "av1") \
+        else stem + ".__h264.mkv"
     scratch = stem + ".__report.json"
     report = stem + ".report.json"    # pass-2 report, kept (drives QC tooling)
 
@@ -364,8 +410,13 @@ def main():
         srt = None if a.no_whisper else transcribe(
             nl, os.path.splitext(nl)[0] + ".srt")
         if srt is None and not a.no_whisper:
-            print("  ! geen transcript (whisper niet gevonden) — "
-                  "randen komen van de gele PiP alleen")
+            # Falling through to PiP-only edges quietly produces a race that
+            # looks finished and is not: the commentator gets clipped at every
+            # break. Cutting on the graphic is a deliberate choice, so make it
+            # one — say so and stop.
+            sys.exit("geen transcript, dus de knippen zouden op het "
+                     "reclamebeeld landen in plaats van op Olavs stem. "
+                     "Herstel whisper, of kies dat bewust met --no-whisper.")
         cmd = [sys.executable, os.path.join(HERE, "reclamevrij.py"), nl,
                "-o", noads, "--scale", str(a.noads_width)]
         if srt:
@@ -378,11 +429,29 @@ def main():
               f"niet op de knip vastgezet (kan de terugkomst laten lekken)")
         joins = None
 
-    # 2. FX -> BBC timeline
-    if not dubtail_step("2. FX op BBC-tijdlijn", fx, bbc, ref,
-                        ["--dub-lang", "zxx", "--dub-title", "FX",
-                         "--ref-lang", "eng", "--ref-title", a.bbc_title],
-                        scratch):
+    # 2. the reference: BBC picture + BBC track + FX, on the BBC timeline
+    if finished:
+        # a finished race already *is* that reference — its FX was aligned once
+        # and its picture is the encode we want to keep. Only its NL track is
+        # being replaced, so it is dropped here and re-made in step 3.
+        print(f"\n=== 2. referentie uit {os.path.basename(finished)} "
+              f"(geen FX-uitlijning, geen her-encode) ===")
+        # map by resolved index: ffmpeg will not parse an optional language
+        # selector ("0:m:language:eng?"), and the NL track has to be left out
+        # by name because it is the one being replaced
+        keep = [i for i, lang in audio_tracks(finished) if lang != "nld"]
+        if not keep:
+            sys.exit(f"{os.path.basename(finished)} heeft geen BBC/FX-sporen")
+        maps = ["-map", "0:v:0"]
+        for i in keep:
+            maps += ["-map", f"0:{i}"]
+        if sh(["ffmpeg", "-y", "-v", "error", "-i", finished, *maps,
+               "-c", "copy", ref]).returncode != 0:
+            sys.exit("kon de referentie niet uit de afgeronde race halen")
+    elif not dubtail_step("2. FX op BBC-tijdlijn", fx, bbc, ref,
+                          ["--dub-lang", "zxx", "--dub-title", "FX",
+                           "--ref-lang", "eng", "--ref-title", a.bbc_title],
+                          scratch):
         sys.exit("pass 1 produced no usable reference")
 
     # 3. NL -> BBC+FX reference. --snap-joins is what keeps the seams exact:
