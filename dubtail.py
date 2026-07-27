@@ -33,6 +33,7 @@ import argparse
 import atexit
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -62,6 +63,23 @@ OUT_SR = 48000
 # dub around it. Still bounded, so a near-silent reference cannot make the
 # fill explode into amplified noise.
 FILL_GAIN_MAX = 4.0       # +12dB
+# Floor on the same correction. It exists only so a freak measurement cannot
+# mute a break; it must stay far enough down that a *hotter* reference can still
+# be matched. A world feed mixed ~9dB above the broadcaster is normal, so the
+# old 0.5 (-6dB) floor silently clipped the match and left every ad break
+# audibly louder than the dub around it.
+FILL_GAIN_MIN = 0.1       # -20dB
+# How long each gap fill takes to rise from the level the dub left off at to its
+# own matched level (and to come back down at the end). Long enough that the
+# arrival reads as the sound coming back up rather than a cut, short enough that
+# no race action is lost under it.
+FILL_RAMP_S = 1.5
+# Loudness every rendered track is normalised to (EBU R128). Both passes emit at
+# this level, so the NL dub and the FX track land on the same loudness and
+# switching tracks does not jump. Applied as one static gain before the AC3
+# encode: no extra encode generation, and the dynamics are untouched.
+TARGET_LUFS = -23.0
+TRUE_PEAK_CEIL = -1.0     # never boost a track's peak above this (dBFS)
 # How far the audio may sit from the picture in the finished file before a
 # player, which reads forward rather than seeking, starts starving. Normal is
 # well under a megabyte; the bug this catches put it a gigabyte away.
@@ -1534,33 +1552,147 @@ def decode_full(src, atempo=None, astream=0, channels=None):
     return x.reshape(-1, channels), channels
 
 
+def snap_to_joins(segments, joins_path, nl_a, tol=3.0, min_gap=30.0):
+    """Put every segment edge that borders a removed ad break exactly on the
+    seam where the dub file was cut.
+
+    Matching cannot find these edges accurately — it locates them from picture
+    motion and lands 0.05-1.5s off. Late by a third of a second is already
+    audible: the first syllable of the commentator's "welkom terug" plays into
+    the gap before the fill takes over, and early clips the last word he said
+    going in. But the seams are not something to estimate — whoever cut the ads
+    knows them exactly (reclamevrij writes them next to its output), so an edge
+    within `tol` of a known seam is moved onto it.
+
+    Edits `segments` in place; returns how many edges moved.
+    """
+    with open(joins_path) as f:
+        joins = json.load(f)["joins"]
+    if not joins:
+        return 0
+
+    def nearest(t):
+        j = min(joins, key=lambda x: abs(x - t))
+        return j if abs(j - t) <= tol else None
+
+    moved = 0
+    for i, s in enumerate(segments):
+        nxt = segments[i + 1] if i + 1 < len(segments) else None
+        # only edges that actually border a break (or the tail of the file)
+        if nxt is not None and nxt["ref_start"] - s["ref_end"] < min_gap:
+            continue
+        j = nearest((s["ref_end"] - s["offset"]) * nl_a)
+        if j is not None:
+            s["ref_end"] = j / nl_a + s["offset"]
+            moved += 1
+        if nxt is not None:
+            j2 = nearest((nxt["ref_start"] - nxt["offset"]) * nl_a)
+            if j2 is not None:
+                nxt["ref_start"] = j2 / nl_a + nxt["offset"]
+                moved += 1
+    return moved
+
+
+def measure_loudness(path, in_args):
+    """(integrated LUFS, sample peak dBFS) of an audio file, via ffmpeg's EBU
+    R128 meter. `in_args` are the input options describing a raw stream.
+    Returns (None, None) when the meter says nothing usable (near-silence)."""
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", *in_args,
+                        "-i", path, "-af", "ebur128=peak=true", "-f", "null",
+                        "-"], capture_output=True, text=True)
+    lufs = re.findall(r"\bI:\s+(-?[\d.]+) LUFS", r.stderr)
+    peak = re.findall(r"\bPeak:\s+(-?[\d.]+) dBFS", r.stderr)
+    return (float(lufs[-1]) if lufs else None,
+            float(peak[-1]) if peak else None)
+
+
+def normalise_gain(path, in_args, target):
+    """dB of static gain that puts `path` at `target` LUFS, held back so the
+    peak never crosses TRUE_PEAK_CEIL (attenuation is never held back — only a
+    boost can clip). Returns (gain_db, measured_lufs)."""
+    lufs, peak = measure_loudness(path, in_args)
+    if lufs is None or lufs < -70:          # silent/unmeasurable: leave it alone
+        return 0.0, lufs
+    gain = target - lufs
+    if peak is not None and gain > 0:
+        gain = min(gain, max(0.0, TRUE_PEAK_CEIL - peak))
+    return gain, lufs
+
+
+def _level(x, blk=0.4):
+    """Level of a mono stretch: the median of its short-block RMS. The median is
+    what lets speech and continuous engine noise be compared — a plain RMS is
+    dragged down by the pauses between sentences and up by the loudest peaks,
+    so matching on it leaves the (gapless) fill sounding louder than the dub."""
+    if x.size == 0:
+        return 0.0
+    n = int(blk * OUT_SR)
+    if x.size < n:
+        return float(np.sqrt((x ** 2).mean() + 1e-18))
+    m = x.size // n
+    r = np.sqrt((x[:m * n].reshape(m, n) ** 2).mean(axis=1) + 1e-18)
+    return float(np.median(r))
+
+
 def fill_gaps(out_audio, en_audio, en_silent):
     """Fill stretches without dub audio using the original reference audio.
 
-    The inserts are scaled to the loudness ratio between both tracks
-    (measured over the covered parts) so no volume jumps occur at
-    bumpers/outro.
+    Two things must line up or the break is plainly audible, and each needs its
+    own fix:
+
+    *Level* is matched per gap. One global ratio cannot serve a world feed that
+    runs hotter than the broadcaster at one break and quieter at the next (on a
+    2011 race both happen, ±5dB either way), so every gap gets the ratio between
+    the reference inside it and the dub on both sides of it.
+
+    *Edges* are ramped. The broadcaster fades its own audio out before going to
+    commercial, so the cut deliberately lands on that near-silent moment — and a
+    fill that starts at full level right there slams in up to 12dB above what
+    just played. Each fill therefore enters at the level the dub actually left
+    off at and rises to the matched level over FILL_RAMP_S, then mirrors that on
+    the way out to meet the returning commentary.
     """
     n = min(len(out_audio), len(en_audio))
-    sub = slice(0, n, 97)  # subsample for the level measurement
-    o, e = out_audio[sub].mean(axis=1), en_audio[sub].mean(axis=1)
-    covered = np.abs(o) > 1e-4
-    gain = 1.0
-    if covered.sum() > OUT_SR // 97:
-        rms_nl = np.sqrt((o[covered] ** 2).mean())
-        rms_en = np.sqrt((e[covered] ** 2).mean()) + 1e-9
-        gain = float(np.clip(rms_nl / rms_en, 0.5, FILL_GAIN_MAX))
+    o_m, e_m = out_audio[:n].mean(axis=1), en_audio[:n].mean(axis=1)
     fade = int(FADE_S * OUT_SR)
+    edge = int(0.35 * OUT_SR)       # window that samples the dub at the seam
+    near = int(20.0 * OUT_SR)       # how much dub around the gap sets the level
+    skip = int(1.0 * OUT_SR)        # ...skipping the broadcaster's own fade
+    gains = []
     for a, b in en_silent:
         i0, i1 = int(a * OUT_SR), min(int(b * OUT_SR), n)
         if i1 - i0 < fade:
             continue
+        fx = _level(e_m[i0:i1])
+        if fx <= 0:
+            continue
+        # the dub's level on either side, past its fade-down/up at the seam
+        nl_ctx = np.concatenate([o_m[max(0, i0 - skip - near):max(0, i0 - skip)],
+                                 o_m[min(n, i1 + skip):min(n, i1 + skip + near)]])
+        nl = _level(nl_ctx)
+        gain = float(np.clip((nl / fx) if nl > 0 else 1.0,
+                             FILL_GAIN_MIN, FILL_GAIN_MAX))
+        # where the dub actually is at the seam, so the fill can start there
+        g_in = float(np.clip(_level(o_m[max(0, i0 - edge):i0]) / fx,
+                             FILL_GAIN_MIN * 0.2, gain))
+        g_out = float(np.clip(_level(o_m[i1:min(n, i1 + edge)]) / fx,
+                              FILL_GAIN_MIN * 0.2, gain))
+
         chunk = en_audio[i0:i1] * gain
-        k = min(fade, (i1 - i0) // 2)
+        ramp = min(int(FILL_RAMP_S * OUT_SR), (i1 - i0) // 3)
+        if ramp > 1:
+            # interpolate the ramp in dB: a linear amplitude slope still reads
+            # as a sudden arrival at the top end
+            up = np.logspace(np.log10(g_in / gain), 0.0, ramp)
+            chunk[:ramp] *= up[:, None]
+            chunk[-ramp:] *= np.logspace(0.0, np.log10(g_out / gain),
+                                         ramp)[:, None]
+        k = min(fade, (i1 - i0) // 2)          # click guard at the hard seam
         chunk[:k] *= np.linspace(0, 1, k)[:, None]
         chunk[-k:] *= np.linspace(1, 0, k)[:, None]
         out_audio[i0:i1] = chunk
-    return gain
+        gains.append(gain)
+    return gains
 
 
 def render(segments, nl_audio, en_dur):
@@ -1645,6 +1777,11 @@ def main():
                     help="output: .mkv (reference + dub track muxed, default) "
                          "or .ac3 (only the synced dub track)")
     ap.add_argument("-b", "--bitrate", default="384k")
+    ap.add_argument("--target-lufs", default=str(TARGET_LUFS), metavar="LUFS",
+                    help=f"normalise the rendered track to this integrated "
+                         f"loudness (default {TARGET_LUFS}, EBU R128) so every "
+                         f"pass emits at the same level; 'none' to leave the "
+                         f"level untouched")
     ap.add_argument("--report", default=None, help="path for the JSON report")
     ap.add_argument("--match", choices=("audio", "video"), default="audio",
                     help="matching signal: 'audio' (onset envelopes; series/"
@@ -1690,7 +1827,20 @@ def main():
                          "into a corner while a commercial plays) and fill them "
                          "from the reference instead of placing the dub's ad "
                          "audio; needs --fill and a reference with real audio")
+    ap.add_argument("--snap-joins", metavar="JSON",
+                    help="put segment edges that border a removed ad break "
+                         "exactly on the seams listed in this file (written by "
+                         "reclamevrij as <output>.joins.json). Matching alone "
+                         "lands them up to 1.5s off, which leaks the return "
+                         "greeting into the gap or clips the last word")
+    ap.add_argument("--segments-from", metavar="REPORT",
+                    help="skip the alignment analysis and place the dub "
+                         "per the segments of this (hand-edited, e.g. "
+                         "via qcplay) report JSON; renders, fills and "
+                         "muxes as usual")
     args = ap.parse_args()
+    args.target_lufs = (None if str(args.target_lufs).lower() in ("none", "off")
+                        else float(args.target_lufs))
 
     dub_lang = args.dub_lang.lower()
     dub_title = args.dub_title or lang_title(dub_lang)
@@ -1713,7 +1863,8 @@ def main():
                   f"stream {nl_astream}"
                   + (f" (language={lang})" if lang else
                      f" (no {dub_lang} tag found)"))
-    extract_wav(args.dub, nl_wav, astream=nl_astream)
+    if not args.segments_from:
+        extract_wav(args.dub, nl_wav, astream=nl_astream)
     if args.ref_track is not None:
         en_astream = args.ref_track
     else:
@@ -1726,150 +1877,176 @@ def main():
     extract_wav(args.ref, en_wav, astream=en_astream)
     en_dur = media_duration(args.ref)
 
-    print("[2/6] computing offset curve...")
-    aud_nl, aud_en = onset_envelope(nl_wav), onset_envelope(en_wav)
-    if args.match == "video":
-        print("      matching on video (motion envelopes)...")
-        env_nl0 = motion_envelope_full(args.dub)
-        env_nl, env_en = env_nl0, motion_envelope_full(args.ref)
+    if args.segments_from:
+        # QC found a mis-placed cut: qcplay writes a corrected report, this
+        # re-renders it verbatim — no analysis, same render/fill/mux/verify.
+        print(f"[2/6] segments from {os.path.basename(args.segments_from)} "
+              f"(skipping alignment)...")
+        with open(args.segments_from) as f:
+            rep = json.load(f)
+        atempo = rep.get("atempo_applied")
+        speed = rep.get("speed_factor") or 1.0
+        segments = sorted(({"ref_start": float(s["ref_start"]),
+                            "ref_end": float(s["ref_end"]),
+                            "offset": float(s["offset"])}
+                           for s in rep["segments"]
+                           if s["ref_end"] > s["ref_start"]),
+                          key=lambda s: s["ref_start"])
+        if not segments:
+            sys.exit(f"no segments in {args.segments_from}")
+        nl_dur = media_duration(args.dub) / (atempo or 1.0)
+        aud_en = onset_envelope(en_wav)
+        ad_breaks = rep.get("ad_breaks") or []
+        print(f"      {len(segments)} segment(s), atempo={atempo or 'none'}")
     else:
-        env_nl, env_en = aud_nl, aud_en
-    rows = offset_curve(env_nl, env_en)
-
-    # speed correction, iterative: first the coarse factor (forced via
-    # --speed, or probe: fps ratios + grid scan), then residual drift via
-    # regression; t_en = o + f*t_nl -> atempo *= 1/f
-    atempo, speed = None, 1.0
-    forced = args.speed
-    for _ in range(3):
-        n_conf = int(((rows[:, 3] > MARGIN_MIN)
-                      & (rows[:, 2] > PEAK_MIN)).sum()) if len(rows) else 0
-        if forced is not None:
-            f, how, forced = forced, "forced via --speed", None
-        elif n_conf >= 6:
-            f = detect_speed(rows)
-            how = "regression"
+        print("[2/6] computing offset curve...")
+        aud_nl, aud_en = onset_envelope(nl_wav), onset_envelope(en_wav)
+        if args.match == "video":
+            print("      matching on video (motion envelopes)...")
+            env_nl0 = motion_envelope_full(args.dub)
+            env_nl, env_en = env_nl0, motion_envelope_full(args.ref)
         else:
-            f, counts = probe_speed(env_nl, env_en,
-                                    video_fps(args.dub), video_fps(args.ref))
-            how = f"probe, top-3 {counts}"
-        if abs(f - 1.0) <= SPEED_TOL:
-            break
-        speed *= f
-        atempo = 1.0 / speed
-        print(f"[3/6] speed difference {100 * (f - 1):+.3f}% ({how}) "
-              f"-> atempo={atempo:.6f}, re-analysing...")
-        extract_wav(args.dub, nl_wav, atempo=atempo, astream=nl_astream)
-        aud_nl = onset_envelope(nl_wav)
-        env_nl = (stretch_env(env_nl0, 1.0 / atempo)
-                  if args.match == "video" else aud_nl)
+            env_nl, env_en = aud_nl, aud_en
         rows = offset_curve(env_nl, env_en)
-    if atempo is None:
-        print(f"[3/6] no speed difference (deviation {100 * (speed - 1):+.4f}%)")
 
-    conf = rows[(rows[:, 3] > MARGIN_MIN) & (rows[:, 2] > PEAK_MIN)]
-    if len(conf) < 3:
-        sys.exit("too few reliable matches — are these the same episodes?")
-    plateaus = split_plateaus(conf)
-    print(f"[4/6] {len(plateaus)} coarse segment(s), fine analysis on micro-cuts...")
+        # speed correction, iterative: first the coarse factor (forced via
+        # --speed, or probe: fps ratios + grid scan), then residual drift via
+        # regression; t_en = o + f*t_nl -> atempo *= 1/f
+        atempo, speed = None, 1.0
+        forced = args.speed
+        for _ in range(3):
+            n_conf = int(((rows[:, 3] > MARGIN_MIN)
+                          & (rows[:, 2] > PEAK_MIN)).sum()) if len(rows) else 0
+            if forced is not None:
+                f, how, forced = forced, "forced via --speed", None
+            elif n_conf >= 6:
+                f = detect_speed(rows)
+                how = "regression"
+            else:
+                f, counts = probe_speed(env_nl, env_en,
+                                        video_fps(args.dub), video_fps(args.ref))
+                how = f"probe, top-3 {counts}"
+            if abs(f - 1.0) <= SPEED_TOL:
+                break
+            speed *= f
+            atempo = 1.0 / speed
+            print(f"[3/6] speed difference {100 * (f - 1):+.3f}% ({how}) "
+                  f"-> atempo={atempo:.6f}, re-analysing...")
+            extract_wav(args.dub, nl_wav, atempo=atempo, astream=nl_astream)
+            aud_nl = onset_envelope(nl_wav)
+            env_nl = (stretch_env(env_nl0, 1.0 / atempo)
+                      if args.match == "video" else aud_nl)
+            rows = offset_curve(env_nl, env_en)
+        if atempo is None:
+            print(f"[3/6] no speed difference (deviation {100 * (speed - 1):+.4f}%)")
 
-    nl_dur = len(env_nl) / FRATE
-    segs = []
-    exts = [(p[0][0], p[-1][0] + WIN_S) for p in plateaus]
-    for i, plat in enumerate(plateaus):
-        base = wmedian(plat[:, 1] - plat[:, 0], plat[:, 3])
-        # also scan the gaps before and after this plateau at the same offset:
-        # speech-only stretches (intro voice-over!) miss the coarse threshold
-        # but often do match on the fine pass
-        t_lo = exts[i - 1][1] if i else 0.0
-        t_hi = exts[i + 1][0] if i + 1 < len(plateaus) else nl_dur
-        track = fine_track(env_nl, env_en, max(0.0, t_lo), t_hi, base)
-        for piece in split_gaps(track):
-            if len(piece) >= 3:
-                segs.extend({"offset": off, "track": sub}
-                            for sub, off in split_fine(piece))
-    segs.sort(key=lambda s: s["track"][0][0])
-    segs = merge_weak_splits(env_nl, env_en, segs)
-    segs = merge_short(segs)
-    segs = chain_filter(segs)
-    nl_a = atempo or 1.0  # dub file time = analysis time * nl_a
-    video_ok = has_video(args.dub) and has_video(args.ref)
-    if video_ok:
-        global CMP_ASPECT
-        aspects = (display_aspect(args.dub), display_aspect(args.ref))
-        if abs(aspects[0] - aspects[1]) > 0.05:
-            CMP_ASPECT = min(aspects)
-            print(f"      aspect ratios {aspects[0]:.2f} vs {aspects[1]:.2f} "
-                  f"-> comparing at {CMP_ASPECT:.2f} (center-crop)")
-        segs = video_arbitrate(args.ref, args.dub, segs, nl_a=nl_a)
+        conf = rows[(rows[:, 3] > MARGIN_MIN) & (rows[:, 2] > PEAK_MIN)]
+        if len(conf) < 3:
+            sys.exit("too few reliable matches — are these the same episodes?")
+        plateaus = split_plateaus(conf)
+        print(f"[4/6] {len(plateaus)} coarse segment(s), fine analysis on micro-cuts...")
+
+        nl_dur = len(env_nl) / FRATE
+        segs = []
+        exts = [(p[0][0], p[-1][0] + WIN_S) for p in plateaus]
+        for i, plat in enumerate(plateaus):
+            base = wmedian(plat[:, 1] - plat[:, 0], plat[:, 3])
+            # also scan the gaps before and after this plateau at the same offset:
+            # speech-only stretches (intro voice-over!) miss the coarse threshold
+            # but often do match on the fine pass
+            t_lo = exts[i - 1][1] if i else 0.0
+            t_hi = exts[i + 1][0] if i + 1 < len(plateaus) else nl_dur
+            track = fine_track(env_nl, env_en, max(0.0, t_lo), t_hi, base)
+            for piece in split_gaps(track):
+                if len(piece) >= 3:
+                    segs.extend({"offset": off, "track": sub}
+                                for sub, off in split_fine(piece))
+        segs.sort(key=lambda s: s["track"][0][0])
         segs = merge_weak_splits(env_nl, env_en, segs)
-    for s in segs:
-        s["nl_lo"], s["nl_hi"] = s["track"][0][0], s["track"][-1][0] + 8.0
-
-    # extend the outer edges while the audio genuinely matches
-    for i, s in enumerate(segs):
-        off = s["offset"]
-        prev_hi = segs[i - 1]["nl_hi"] if i else 0.0
-        s["nl_lo"] = extend_edge(env_nl, env_en, off, s["nl_lo"], -1,
-                                 max(prev_hi, -off))
-        nxt_lo = segs[i + 1]["nl_lo"] if i + 1 < len(segs) else nl_dur
-        s["nl_hi"] = min(extend_edge(env_nl, env_en, off, s["nl_hi"] - 4.0, +1,
-                                     min(nxt_lo, nl_dur, en_dur - off) - 4.0) + 4.0,
-                         nl_dur, en_dur - off)
-
-    if not segs:
-        sys.exit("no usable segments found — are these the same episodes?")
-
-    # cut points between consecutive segments
-    for a, b in zip(segs, segs[1:]):
-        t_c = find_boundary(env_nl, env_en, a["offset"], b["offset"],
-                            a["nl_hi"] - 4.0, b["nl_lo"] + 4.0)
-        a["nl_hi"], b["nl_lo"] = t_c, t_c
-
-    if video_ok:
-        rms_nl, rms_en = rms_track(nl_wav), rms_track(en_wav)
-        audio_ref = (rms_nl, rms_en, rms_floor(rms_nl), rms_floor(rms_en))
-        thr = calibrate_video_thr(args.ref, args.dub, segs, nl_a)
-        segs = refine_edges(aud_nl, aud_en, audio_ref, args.ref, args.dub,
-                            segs, nl_dur, en_dur, nl_a, thr)
-
-    if args.match == "video":
-        # video determines the boundaries, but the dub source may have its own
-        # AV sync: refine per segment the offset at which the AUDIO matches
-        print("      refining audio offset per segment (source AV sync)...")
-        deltas = []
+        segs = merge_short(segs)
+        segs = chain_filter(segs)
+        nl_a = atempo or 1.0  # dub file time = analysis time * nl_a
+        video_ok = has_video(args.dub) and has_video(args.ref)
+        if video_ok:
+            global CMP_ASPECT
+            aspects = (display_aspect(args.dub), display_aspect(args.ref))
+            if abs(aspects[0] - aspects[1]) > 0.05:
+                CMP_ASPECT = min(aspects)
+                print(f"      aspect ratios {aspects[0]:.2f} vs {aspects[1]:.2f} "
+                      f"-> comparing at {CMP_ASPECT:.2f} (center-crop)")
+            segs = video_arbitrate(args.ref, args.dub, segs, nl_a=nl_a)
+            segs = merge_weak_splits(env_nl, env_en, segs)
         for s in segs:
-            pts = [r for t in np.arange(s["nl_lo"], s["nl_hi"] - 8.0, 2.0)
-                   if (r := local_offset(aud_nl, aud_en, t, s["offset"],
-                                         search_s=0.8)) and r[1] > 0.25]
-            if len(pts) >= 5:
-                arr = np.array(pts)
-                d = wmedian(arr[:, 0], arr[:, 1]) - s["offset"]
-                if abs(d) <= 0.7:
-                    s["audio_offset"] = s["offset"] + d
-                    deltas.append(d)
-        med = float(np.median(deltas)) if deltas else 0.0
-        print(f"      AV-sync delta: median {1000 * med:+.0f}ms "
-              f"({len(deltas)}/{len(segs)} segments measured)")
-        for s in segs:
-            s.setdefault("audio_offset", s["offset"] + med)
+            s["nl_lo"], s["nl_hi"] = s["track"][0][0], s["track"][-1][0] + 8.0
 
-    segments = [{"ref_start": s["nl_lo"] + s["offset"],
-                 "ref_end": s["nl_hi"] + s["offset"],
-                 "offset": s.get("audio_offset", s["offset"])} for s in segs]
+        # extend the outer edges while the audio genuinely matches
+        for i, s in enumerate(segs):
+            off = s["offset"]
+            prev_hi = segs[i - 1]["nl_hi"] if i else 0.0
+            s["nl_lo"] = extend_edge(env_nl, env_en, off, s["nl_lo"], -1,
+                                     max(prev_hi, -off))
+            nxt_lo = segs[i + 1]["nl_lo"] if i + 1 < len(segs) else nl_dur
+            s["nl_hi"] = min(extend_edge(env_nl, env_en, off, s["nl_hi"] - 4.0, +1,
+                                         min(nxt_lo, nl_dur, en_dur - off) - 4.0) + 4.0,
+                             nl_dur, en_dur - off)
 
-    ad_breaks = []
-    if args.drop_ads:
-        if not args.fill:
-            print("      --drop-ads needs --fill to cover the breaks — skipping")
-        else:
-            print("      scanning for picture-in-picture ad breaks...")
-            ad_breaks = detect_ads(segments, en_wav, nl_wav, args.ref, args.dub,
-                                   nl_a)
-            if ad_breaks:
-                segments = carve_ads(segments, ad_breaks)
+        if not segs:
+            sys.exit("no usable segments found — are these the same episodes?")
+
+        # cut points between consecutive segments
+        for a, b in zip(segs, segs[1:]):
+            t_c = find_boundary(env_nl, env_en, a["offset"], b["offset"],
+                                a["nl_hi"] - 4.0, b["nl_lo"] + 4.0)
+            a["nl_hi"], b["nl_lo"] = t_c, t_c
+
+        if video_ok:
+            rms_nl, rms_en = rms_track(nl_wav), rms_track(en_wav)
+            audio_ref = (rms_nl, rms_en, rms_floor(rms_nl), rms_floor(rms_en))
+            thr = calibrate_video_thr(args.ref, args.dub, segs, nl_a)
+            segs = refine_edges(aud_nl, aud_en, audio_ref, args.ref, args.dub,
+                                segs, nl_dur, en_dur, nl_a, thr)
+
+        if args.match == "video":
+            # video determines the boundaries, but the dub source may have its own
+            # AV sync: refine per segment the offset at which the AUDIO matches
+            print("      refining audio offset per segment (source AV sync)...")
+            deltas = []
+            for s in segs:
+                pts = [r for t in np.arange(s["nl_lo"], s["nl_hi"] - 8.0, 2.0)
+                       if (r := local_offset(aud_nl, aud_en, t, s["offset"],
+                                             search_s=0.8)) and r[1] > 0.25]
+                if len(pts) >= 5:
+                    arr = np.array(pts)
+                    d = wmedian(arr[:, 0], arr[:, 1]) - s["offset"]
+                    if abs(d) <= 0.7:
+                        s["audio_offset"] = s["offset"] + d
+                        deltas.append(d)
+            med = float(np.median(deltas)) if deltas else 0.0
+            print(f"      AV-sync delta: median {1000 * med:+.0f}ms "
+                  f"({len(deltas)}/{len(segs)} segments measured)")
+            for s in segs:
+                s.setdefault("audio_offset", s["offset"] + med)
+
+        segments = [{"ref_start": s["nl_lo"] + s["offset"],
+                     "ref_end": s["nl_hi"] + s["offset"],
+                     "offset": s.get("audio_offset", s["offset"])} for s in segs]
+
+        ad_breaks = []
+        if args.drop_ads:
+            if not args.fill:
+                print("      --drop-ads needs --fill to cover the breaks — skipping")
+            else:
+                print("      scanning for picture-in-picture ad breaks...")
+                ad_breaks = detect_ads(segments, en_wav, nl_wav, args.ref, args.dub,
+                                       nl_a)
+                if ad_breaks:
+                    segments = carve_ads(segments, ad_breaks)
 
     overlaps_fixed = enforce_dub_continuity(segments)
+
+    if args.snap_joins:
+        n_snap = snap_to_joins(segments, args.snap_joins, nl_a)
+        print(f"      snapped {n_snap} segment edge(s) to the known cut seams")
 
     print("      segment overview (reference timeline):")
     for i, s in enumerate(segments, 1):
@@ -1902,14 +2079,29 @@ def main():
     fill_gain = None
     if args.fill and en_silent:
         en_audio, _ = decode_full(args.ref, astream=en_astream, channels=ch)
-        fill_gain = fill_gaps(out_audio, en_audio, en_silent)
+        fill_gains = fill_gaps(out_audio, en_audio, en_silent)
         total = sum(b - a for a, b in en_silent)
-        print(f"      filled {len(en_silent)} gap(s) ({total:.1f}s) with "
-              f"original audio (gain {20 * np.log10(fill_gain):+.1f} dB)")
+        if fill_gains:
+            g = 20 * np.log10(np.array(fill_gains))
+            fill_gain = float(np.median(fill_gains))
+            print(f"      filled {len(fill_gains)} gap(s) ({total:.1f}s) with "
+                  f"original audio (per-gap gain {g.min():+.1f}..{g.max():+.1f} "
+                  f"dB, ramped {FILL_RAMP_S}s at each edge)")
     raw = os.path.join(tmp, "out.f32")
     out_audio.tofile(raw)
-    run(["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", str(OUT_SR),
-         "-ch_layout", "stereo" if ch == 2 else f"{ch}c", "-i", raw,
+    raw_args = ["-f", "f32le", "-ar", str(OUT_SR),
+                "-ch_layout", "stereo" if ch == 2 else f"{ch}c"]
+    # Level every rendered track to the same loudness, folded into the AC3
+    # encode so it costs no extra generation. Without this the world feed (mixed
+    # far hotter than a broadcaster's commentary) lands ~8dB above the dub and
+    # switching audio tracks jumps.
+    gain_db, meas = (0.0, None) if args.target_lufs is None else \
+        normalise_gain(raw, raw_args, args.target_lufs)
+    if meas is not None:
+        print(f"      loudness {meas:+.1f} LUFS -> {args.target_lufs:+.1f} "
+              f"({gain_db:+.1f} dB)")
+    vol = ["-filter:a", f"volume={gain_db:.2f}dB"] if abs(gain_db) > 0.05 else []
+    run(["ffmpeg", "-v", "error", "-y", *raw_args, "-i", raw, *vol,
          "-c:a", "ac3", "-b:a", args.bitrate, ac3_out])
     if do_mux:
         label = f"'{dub_title}', {dub_lang}" if dub_title else dub_lang
@@ -1981,6 +2173,9 @@ def main():
               "ref_silent": [[round(a, 2), round(b, 2)] for a, b in en_silent],
               "filled_from_ref": bool(args.fill and en_silent),
               "fill_gain": fill_gain,
+              "loudness_lufs": meas,
+              "loudness_gain_db": round(gain_db, 2),
+              "target_lufs": args.target_lufs,
               "verify_windows_ok": int(ok.sum()) if len(res) else 0,
               "verify_windows_total": int(plaus.sum()) if len(res) else 0,
               "verify_anomalies": [[float(r[0]), float(r[1] - r[0])]

@@ -60,7 +60,9 @@ def video_fps(path):
 
 
 def build(report_path, bbc, fx, nl, out_path, project,
-          tl_fps, nl_fps, pip_scale=0.42, pip_pos=(560, 300)):
+          tl_fps, nl_fps, pip_scale=0.42, pip_pos=(45, 22)):
+    # NB: Resolve reads FCPXML transform position as "100 = frame height", i.e.
+    # 1 unit = 1080/100 = 10.8 px. So (45, 22) -> ~(486, 238) px = bottom-right.
     rep = json.load(open(report_path))
     nl_a = rep.get("atempo_applied") or 1.0     # dub-file time = analysis * nl_a
     segs = rep["segments"]
@@ -166,18 +168,19 @@ def main():
     print(f"  BBC   {os.path.basename(bbc)}")
     print(f"  NL    {os.path.basename(nl)}")
 
-    # aligned FX out of the finished output (by language tag, robust)
-    fx_out = os.path.join(qc, f"r{a.round:02d}.fx.mka")
+    # FX decoded to WAV in the QC folder — Resolve won't link a bare .mka.
+    # BBC/NL are referenced in place (.mkv links fine; F: is exFAT so no
+    # hardlinks, and copying multi-GB clips per race is not worth it).
+    fx_out = os.path.join(qc, f"r{a.round:02d}.fx.wav")
     if not os.path.exists(fx_out):
-        print("  FX extraheren uit de finished output...")
+        print("  FX uit de finished output naar WAV...")
         sh(["ffmpeg", "-v", "error", "-y", "-i", base,
-            "-map", "0:m:language:zxx", "-c", "copy", fx_out], check=True)
+            "-map", "0:m:language:zxx", "-c:a", "pcm_s16le", fx_out], check=True)
 
     report = ensure_report(nl, bbc, os.path.splitext(base)[0] + ".report.json")
 
     out = os.path.join(qc, f"R{a.round:02d}_cutcheck.fcpxml")
-    build(report, bbc, fx_out, nl, out, project,
-          video_fps(bbc), video_fps(nl))
+    build(report, bbc, fx_out, nl, out, project, video_fps(bbc), video_fps(nl))
     print(f"klaar: {out}")
 
 

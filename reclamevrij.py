@@ -27,6 +27,7 @@ Usage:
 """
 import argparse
 import atexit
+import json
 import os
 import shutil
 import subprocess
@@ -90,11 +91,16 @@ DEFAULT_PROFILE = "rtlgp"
 
 
 def detect(path, profile):
-    """Return a list of (start, end) ad intervals in seconds for `profile`."""
+    """Return a list of (start, end) ad intervals in seconds for `profile`.
+
+    Raises RuntimeError when the decode dies or stops early (I/O hiccup,
+    killed ffmpeg): a truncated scan silently misses every later break, so
+    it must never be mistaken for — let alone cached as — a complete one."""
     cmd = ["ffmpeg", "-hide_banner", "-nostats", "-i", path,
            "-vf", f"fps={_FPS},scale={_SCAN_W}:{_SCAN_H}",
            "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    err = tempfile.TemporaryFile()
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err)
     fsize = _SCAN_W * _SCAN_H * 3
     t, scores = 0, []
     while True:
@@ -104,7 +110,15 @@ def detect(path, profile):
         a = np.frombuffer(buf, np.uint8).reshape(_SCAN_H, _SCAN_W, 3).astype(int)
         scores.append((t, profile.score(a)))
         t += 1
-    p.wait()
+    rc = p.wait()
+    file_dur = _duration(path)
+    if rc != 0 or t < 0.95 * file_dur:
+        err.seek(0)
+        tail = err.read()[-500:].decode("utf-8", "replace").strip()
+        raise RuntimeError(
+            f"reclame-scan stopte vroeg: {t}s van {file_dur:.0f}s gedecodeerd "
+            f"(ffmpeg exit {rc})" + (f"\n{tail}" if tail else ""))
+    err.close()
 
     on = [t for t, s in scores if s > profile.thr]
     # group consecutive-ish "on" seconds into intervals
@@ -121,6 +135,64 @@ def detect(path, profile):
         if b - a + 1 < profile.min_len:
             continue
         out.append((max(0.0, a - profile.pad), min(dur, b + 1 + profile.pad)))
+    return out, dur
+
+
+def _silences(path, t0, t1):
+    """Silence [start, end] intervals within [t0, t1], in ABSOLUTE time. ffmpeg's
+    `-ss` re-bases silencedetect to 0, so t0 is added back."""
+    import re
+    r = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-nostats", "-ss", f"{t0:.3f}", "-to",
+         f"{t1:.3f}", "-i", path, "-af", "silencedetect=noise=-32dB:d=0.20",
+         "-f", "null", "-"], capture_output=True, text=True)
+    outs, cur = [], None
+    for m in re.finditer(r"silence_(start|end): ([\d.]+)", r.stderr):
+        if m.group(1) == "start":
+            cur = float(m.group(2)) + t0
+        elif cur is not None:
+            outs.append((cur, float(m.group(2)) + t0))
+            cur = None
+    return outs
+
+
+def _snap_start(path, t):
+    """Move a cut start onto the silence just after `t` — his last word is kept,
+    the jingle after it goes."""
+    for s, e in _silences(path, t - 1.0, t + 4.0):
+        if e > t - 0.3:
+            return max(t - 0.3, s)
+    return t
+
+
+def _snap_end(path, t):
+    """Move a cut end onto the silence just before `t` — the leader goes, his
+    first word back is kept."""
+    best = t
+    for s, e in _silences(path, t - 4.0, t + 1.0):
+        if s < t + 0.3:
+            best = min(t + 0.3, e)
+    return best
+
+
+def whisper_breaks(path, srt, profile):
+    """Refine the yellow-PiP anchors to the commentator's speech edges using a
+    whisper transcript (qc_breaks.propose): keep his wind-down as the break
+    opens and his return (however worded) as it ends, drop the jingle + ads in
+    between, then snap each edge to the nearest silence. Returns the ad intervals
+    to remove — a drop-in for detect()'s output."""
+    import qc_breaks   # lazy: qc_breaks imports us, so avoid a load-time cycle
+    anchors, dur = detect(path, profile)
+    segs = qc_breaks.parse_srt(srt)
+    out = []
+    for anc in anchors:
+        r = qc_breaks.propose(segs, anc)
+        if not r:
+            out.append(anc)          # no transcript help here — keep the raw PiP
+            continue
+        cs, ce = _snap_start(path, r[0]), _snap_end(path, r[1])
+        if ce - cs > 3:
+            out.append((cs, ce))
     return out, dur
 
 
@@ -144,6 +216,31 @@ def _keeps(ivals, dur):
     if dur - cursor > 0.5:
         keeps.append((cursor, dur))
     return keeps
+
+
+def _joins(ivals, dur):
+    """Where each removed block leaves a seam in the *cut* file: the running
+    length of the kept material before it.
+
+    dubtail has to place its segment edges exactly on these, and it cannot find
+    them by matching (picture motion puts them up to 1.5s off, which plays the
+    first syllable of the commentator's return into the ad gap). Whoever made
+    the cut knows them exactly, so they are written out next to the file.
+    """
+    joins, acc = [], 0.0
+    for a, b in _keeps(ivals, dur)[:-1]:
+        acc += b - a
+        joins.append(round(acc, 3))
+    return joins
+
+
+def write_joins(path, ivals, dur, source):
+    data = {"source": os.path.basename(source), "duration": round(dur, 3),
+            "ad_breaks": [[round(a, 3), round(b, 3)] for a, b in ivals],
+            "joins": _joins(ivals, dur)}
+    with open(path, "w") as f:
+        json.dump(data, f, indent=1)
+    return data["joins"]
 
 
 def _color_args(video):
@@ -178,7 +275,7 @@ def _cut_subs(path, keeps, idx, tmp):
     return out
 
 
-def carve(path, ivals, output, crf=20, preset="veryfast"):
+def carve(path, ivals, output, crf=20, preset="veryfast", scale=None):
     """Remove the reclame intervals, cutting every stream A/V-locked.
 
     A frame-exact *interior* cut cannot be done reliably by stream copy: with
@@ -208,7 +305,14 @@ def carve(path, ivals, output, crf=20, preset="veryfast"):
     n = len(keeps)
     fc = [f"[0:v:0]trim={a:.4f}:{b:.4f},setpts=PTS-STARTPTS[v{k}]"
           for k, (a, b) in enumerate(keeps)]
-    fc.append("".join(f"[v{k}]" for k in range(n)) + f"concat=n={n}:v=1:a=0[vout]")
+    # In the dub workflow the cut video is only matched on and then discarded, so
+    # `scale` can shrink it (e.g. 640) to make this re-encode fast and small —
+    # dubtail down-scales for motion matching anyway. Audio stays untouched.
+    vcat = "".join(f"[v{k}]" for k in range(n))
+    if scale:
+        fc.append(f"{vcat}concat=n={n}:v=1:a=0,scale={scale}:-2[vout]")
+    else:
+        fc.append(f"{vcat}concat=n={n}:v=1:a=0[vout]")
     maps, meta = ["-map", "[vout]"], []
     for ai in range(len(audios)):
         fc += [f"[0:a:{ai}]atrim={a:.4f}:{b:.4f},asetpts=PTS-STARTPTS[a{ai}_{k}]"
@@ -258,10 +362,21 @@ def main():
                     help="list the available profiles and exit")
     ap.add_argument("--scan-only", action="store_true",
                     help="detect and print breaks, do not write a file")
+    ap.add_argument("--breaks-from", metavar="JSON",
+                    help="skip detection: cut the ad ranges listed in this "
+                         "JSON (as written/edited by qcplay --ads)")
+    ap.add_argument("--whisper", metavar="SRT",
+                    help="refine each yellow-PiP break to the commentator's "
+                         "speech edges using this faster-whisper transcript "
+                         "(keeps his wind-down + return, drops jingle/ads)")
     ap.add_argument("--crf", type=int, default=20,
                     help="video quality of the re-encode (lower=better, def 20)")
     ap.add_argument("--preset", default="veryfast",
                     help="x264/x265 speed preset (default veryfast)")
+    ap.add_argument("--scale", type=int, metavar="W",
+                    help="downscale the cut video to this width (audio kept "
+                         "full). For a match-only dub noads there is no reason "
+                         "to keep 1080p — e.g. --scale 640 is far faster/smaller")
     a = ap.parse_args()
 
     if a.list_profiles:
@@ -271,9 +386,20 @@ def main():
     if not a.input:
         ap.error("the input file is required")
 
-    profile = PROFILES[a.profile]
-    print(f"scanning for ad breaks (profile: {profile.name})...")
-    ivals, dur = detect(a.input, profile)
+    if a.breaks_from:
+        data = json.load(open(a.breaks_from))
+        ivals = [tuple(map(float, iv)) for iv in data["ad_breaks"]]
+        dur = _duration(a.input)
+        print(f"reclame-blokken uit {os.path.basename(a.breaks_from)}")
+    elif a.whisper:
+        profile = PROFILES[a.profile]
+        print(f"scanning for ad breaks (profile: {profile.name}) + "
+              f"whisper-verfijning van de randen...")
+        ivals, dur = whisper_breaks(a.input, a.whisper, profile)
+    else:
+        profile = PROFILES[a.profile]
+        print(f"scanning for ad breaks (profile: {profile.name})...")
+        ivals, dur = detect(a.input, profile)
     if not ivals:
         print("no ad breaks found")
         return
@@ -286,8 +412,14 @@ def main():
         return
 
     out = a.output or os.path.splitext(a.input)[0] + ".noads.mkv"
-    print(f"\nA/V-locked knippen -> {out}")
-    carve(a.input, ivals, out, a.crf, a.preset)
+    print(f"\nA/V-locked knippen -> {out}"
+          + (f"  (video -> {a.scale}px)" if a.scale else ""))
+    carve(a.input, ivals, out, a.crf, a.preset, a.scale)
+    # always, not on request: dubtail needs these to place its segment edges,
+    # and an option would eventually be forgotten on some race
+    sidecar = os.path.splitext(out)[0] + ".joins.json"
+    write_joins(sidecar, ivals, dur, a.input)
+    print(f"  naden -> {os.path.basename(sidecar)}")
     print(f"klaar: {out}  (~{(dur - total)/60:.1f} min reclamevrij)")
 
 
